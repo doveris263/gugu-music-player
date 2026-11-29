@@ -157,8 +157,8 @@ export function applyPendingUpdate() {
       return { applied: false, reason: String(err.message || err) };
     }
   }
-  // 根目录的文档也更新
-  for (const f of ["README.md", "README.txt", "一定要先看README！.txt", "LICENSE", "package.json"]) {
+  // 根目录的文档也更新（排错助手.md 被 README 引用，不带上就成了死链接）
+  for (const f of ["README.md", "README.txt", "一定要先看README！.txt", "排错助手.md", "LICENSE", "package.json"]) {
     const src = path.join(PENDING, f);
     if (fs.existsSync(src)) {
       try {
