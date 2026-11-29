@@ -1,14 +1,21 @@
 // 浮窗界面：GM 看到控制台，玩家只看到「正在播放 + 自己的音量」。
-import { initOBR, createBus, apiGet, apiPost, apiBase, uploadTrack, mediaDuration, lsGet, lsSet, lsDel, tokenKey, report } from "./lib.js";
+import { initOBR, createBus, apiGet, apiPost, apiBase, uploadTrack, mediaDuration, lsGet, lsSet, lsDel, tokenKey, report, volumeSettable } from "./lib.js";
 import { Engine } from "./engine.js";
 
-window.__appBuild = "build-folders-1";
+window.__appBuild = "build-stop-1";
+
+/**
+ * 本设备能不能改媒体音量。iOS / iPadOS 上 volume 是只读的，
+ * 滑块拖了也不会变 —— 界面得照实说，别放一个骗人的控件。
+ */
+const VOL_SETTABLE = volumeSettable();
 
 const ICON = {
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72c0 .8.87 1.3 1.56.9l11.1-6.86a1.05 1.05 0 0 0 0-1.8L9.56 4.24A1.05 1.05 0 0 0 8 5.14Z"/></svg>',
   pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4.5" width="4" height="15" rx="1.4"/><rect x="14" y="4.5" width="4" height="15" rx="1.4"/></svg>',
   prev: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.2a1.1 1.1 0 0 1 2.2 0v13.6a1.1 1.1 0 0 1-2.2 0z"/><path d="M19.4 6.1c.7-.44 1.6.06 1.6.9v10.1c0 .84-.9 1.34-1.6.9l-8.7-5.05a1.05 1.05 0 0 1 0-1.8z"/></svg>',
   next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 5.2a1.1 1.1 0 0 0-2.2 0v13.6a1.1 1.1 0 0 0 2.2 0z"/><path d="M4.6 6.1c-.7-.44-1.6.06-1.6.9v10.1c0 .84.9 1.34 1.6.9l8.7-5.05a1.05 1.05 0 0 0 0-1.8z"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5.6" y="5.6" width="12.8" height="12.8" rx="2.4"/></svg>',
   loop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.60 12.00A7.4 7.4 0 0 1 18.06 7.76"/><path d="M19.27 9.48L16.55 8.82L19.58 6.69Z" fill="currentColor" stroke="none"/><path d="M19.40 12.00A7.4 7.4 0 0 1 5.94 16.24"/><path d="M4.73 14.52L7.45 15.18L4.42 17.31Z" fill="currentColor" stroke="none"/></svg>',
   loop1: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.60 12.00A7.4 7.4 0 0 1 18.06 7.76"/><path d="M19.27 9.48L16.55 8.82L19.58 6.69Z" fill="currentColor" stroke="none"/><path d="M19.40 12.00A7.4 7.4 0 0 1 5.94 16.24"/><path d="M4.73 14.52L7.45 15.18L4.42 17.31Z" fill="currentColor" stroke="none"/><text x="12" y="14.9" text-anchor="middle" font-size="8.6" font-weight="700" fill="currentColor" stroke="none">1</text></svg>',
   music: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6.2c0-.5.3-.9.8-1L18 3.3c.7-.2 1.4.3 1.4 1v1.2c0 .5-.3.9-.8 1L11.5 8v10.2"/><circle cx="6.9" cy="18" r="2.6"/><circle cx="16.4" cy="18" r="2.6"/></svg>',
@@ -46,7 +53,7 @@ const DIAG_MAX = 20;
 /** 前端构建标记：改了 public/ 下的前端代码就顺手改这里。
     浏览器把旧 app.js 留在内存里时，界面看上去一切正常但新功能就是不出现，
     这个字符串显示在「设置 → 诊断」里，一眼就能分清是代码没生效还是浏览器没刷新。 */
-const APP_BUILD = "2026-11-18 21:05";
+const APP_BUILD = "2026-11-29 18:34";
 
 const S = {
   upd: { current: "", latest: "", hasUpdate: false, autoUpdate: true, ready: false, readyVersion: "" },
@@ -283,6 +290,9 @@ function nowCard(seekable) {
           ? '<span class="pulse"></span>缓冲中…'
           : S.now.playback.playing
           ? '<span class="pulse"></span>正在播放'
+          : // 停在开头 = 停止过；停在中间 = 只是暂停。两者对玩家是不同的事
+          (Number(S.now.playback.position) || 0) <= 0.2
+          ? "已停止"
           : "已暂停"
       }</div>
       <div class="title">${esc(title)}</div>
@@ -308,6 +318,7 @@ function gmView() {
     p?.playing ? "pause" : "play"
   )}</button>
     <button class="tbtn" data-act="next" ${list.length ? "" : "disabled"}>${icon("next")}</button>
+    <button class="tbtn" data-act="stop" ${S.now?.track ? "" : "disabled"} title="停止并回到开头">${icon("stop")}</button>
     <button class="tbtn loop-btn ${loop === "track" ? "active" : ""}" data-act="loop" onclick="window.__bardLoop()" data-loop="${
     loop === "track" ? "track" : "list"
   }" title="${loop === "track" ? "单曲循环：开（一直重复这首）" : "单曲循环：关（按列表依次播放）"}">${icon(loop === "track" ? "loop1" : "loop")}</button>
@@ -496,10 +507,10 @@ function settingsView() {
   return ask + `
   <div class="section">播放</div>
   <div class="setting"><div class="setting-main"><div class="setting-title">我的音量</div>
-    <div class="setting-desc">只影响你自己</div></div></div>
+    <div class="setting-desc">只影响你自己${VOL_SETTABLE ? "" : "；本设备音量由侧边键控制，这里只能静音"}</div></div></div>
   <div class="vol"><input type="range" min="0" max="100" value="${mine}" data-act="vol" /><span class="vol-val">${mine}%</span></div>
   <div class="setting"><div class="setting-main"><div class="setting-title">全房间音量</div>
-    <div class="setting-desc">广播给所有玩家，玩家还能各自再调</div></div></div>
+    <div class="setting-desc">广播给所有玩家，玩家还能各自再调${VOL_SETTABLE ? "" : "（苹果设备调不动）"}</div></div></div>
   <div class="vol"><input type="range" min="0" max="100" value="${master}" data-act="master-vol" /><span class="vol-val" data-master>${master}%</span></div>
 
   <div class="section">可见性</div>
@@ -548,10 +559,14 @@ function playerView() {
   ${
     canClaim
       ? `<button class="btn block" data-act="reclaim" style="margin-bottom:12px">我是主持，取得播放控制权</button>`
-      : `<div class="player-note">音乐由 GM 统一播放，你只能调节自己的音量。关闭面板也不会中断。</div>`
+      : `<div class="player-note">${
+          engine
+            ? "音乐只在这个窗口里播放，关掉面板就会静音；音量请用设备音量键。"
+            : "音乐由 GM 统一播放，你只能调节自己的音量。关闭面板也不会中断。"
+        }</div>`
   }
   <div class="field">
-    <div class="label">我的音量 <span class="hint">${vol}%</span></div>
+    <div class="label">我的音量 <span class="hint">${VOL_SETTABLE ? `${vol}%` : "用设备音量键"}</span></div>
     <div class="vol"><input type="range" min="0" max="100" value="${vol}" data-act="vol" /></div>
   </div>
   ${hasTrack ? "" : '<div class="player-note">GM 一开始播放，你就会自动听到。</div>'}`;
@@ -1213,6 +1228,9 @@ document.addEventListener("click", (ev) => {
   else if (act === "toggle") command({ type: S.now?.playback?.playing ? "pause" : "play" });
   else if (act === "prev") command({ type: "prev" });
   else if (act === "next") command({ type: "next" });
+  // 停止 = 暂停 + 进度归零，曲目留在原位：再点播放从这首的开头重来。
+  // 服务端 rooms.js 的 stop 分支就是这套语义，前端只负责发指令。
+  else if (act === "stop") command({ type: "stop" });
   else if (act === "pick") command({ type: "select", trackId: id });
   else if (act === "remove") {
     askConfirm("从歌单移除这首？", { type: "playlist", op: "remove", trackId: id });
@@ -1227,7 +1245,12 @@ document.addEventListener("click", (ev) => {
     applyBg();
     render(true);
   }
-  else if (act === "unlock") bus?.post({ t: "unlock" });
+  else if (act === "unlock") {
+    // 浮窗自己持有音频时（苹果设备），play() 必须落在这次点击的同一个调用栈里：
+    // 消息绕一圈 BroadcastChannel 再回来，WebKit 已经不认这个手势了，照样抛 NotAllowedError。
+    if (engine) engine.unlock();
+    else bus?.post({ t: "unlock" });
+  }
   else if (act === "fail-copy") {
     copyText(failCardText(S.failCard || {})).then((ok) =>
       toast(ok ? "已复制，直接粘给开发者就行" : "复制失败，请手动选中卡片文字", ok ? "info" : "err")
@@ -1523,6 +1546,43 @@ async function loadUpdateState() {
   } catch {}
 }
 
+// ---------- 浮窗生命周期探测（临时） ----------
+// 目的：搞清 OBR 关掉浮窗时，是把 iframe 销毁，还是只隐藏。
+//   销毁  → pagehide 上报，之后没有 tick  → iOS 上「关面板即静音」成立，必须换架构
+//   只隐藏 → 没有 pagehide，tick 继续（可能变慢）→ 已经在播的音频照旧，什么都不用改
+// 判据全部通过 report() 落到服务端日志，不依赖用户描述。
+// 测完确认结论后，把 PROBE_LIFECYCLE 置 false（或直接删掉这一段）即可。
+const PROBE_LIFECYCLE = true;
+const PROBE_TICKS = 12; // 每 10 秒一次，最多两分钟：够覆盖「开面板 → 播 → 关掉 → 等一会」这一串动作
+
+function probeLifecycle() {
+  if (!PROBE_LIFECYCLE) return;
+  const sid = Math.random().toString(16).slice(2, 10);
+  const t0 = Date.now();
+  let n = 0;
+  const snap = () => ({
+    sid,
+    n,
+    ms: Date.now() - t0,
+    vis: document.visibilityState,
+    hidden: document.hidden,
+    focus: document.hasFocus(),
+    // 浮窗自己有没有引擎，直接决定这份日志是「后台在发声」还是「浮窗在发声」
+    engine: engine ? "popover" : "",
+    audio: engine ? Math.round((engine.audio?.currentTime || 0) * 10) / 10 : null,
+    paused: engine ? Boolean(engine.audio?.paused) : null,
+  });
+  report("panel-open", { ...snap(), ua: String(navigator.userAgent).slice(0, 120) });
+  document.addEventListener("visibilitychange", () => report("panel-vis", snap()));
+  window.addEventListener("pagehide", () => report("panel-pagehide", snap()));
+  window.addEventListener("pageshow", () => report("panel-pageshow", snap()));
+  const timer = setInterval(() => {
+    n++;
+    if (n > PROBE_TICKS) return clearInterval(timer);
+    report("panel-tick", snap());
+  }, 10000);
+}
+
 // ---------- 启动 ----------
 // 背景图：类名挂到 body 上，样式里只管 .has-bg 这一种形态；关掉就回到纯色底。
 function applyBg() {
@@ -1542,6 +1602,7 @@ async function boot() {
 
   bus = createBus({ onMessage: onBus });
   bus.post({ t: "who" });
+  probeLifecycle();
   render(true);
 
   setTimeout(() => {

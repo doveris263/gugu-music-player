@@ -38,6 +38,11 @@ export class Engine {
     this.audio = new Audio();
     this.audio.preload = "auto";
     this.audio.volume = 0;
+    // 挂到文档上：iOS 的 WebKit 对「游离元素」一向更挑剔，而 <audio> 没有 controls
+    // 时不产生任何可见盒子，插进 body 不影响布局。
+    try {
+      document.body?.appendChild(this.audio);
+    } catch {}
 
     this.now = null;
     this.state = null;
@@ -487,8 +492,40 @@ export class Engine {
     }
     this.applyVolume();
     if (p.playing) this.play();
-    else this.pause();
+    else {
+      // 要跳一大截才停（点「停止」回 0、暂停期间被拖走）：直接停，别淡出。
+      // 淡出的那 220ms 播放头还在旧位置，紧接着 seek 会把开头漏出来一小段。
+      const target = Number(p.position) || 0;
+      const jump = this.audio.readyState >= 1 && Math.abs(this.audio.currentTime - target) > 1.5;
+      if (jump) this.pauseNow();
+      else this.pause();
+      // 暂停时把本地播放头对齐到服务端位置。两件事都靠它：
+      //   1. 点了「停止」→ 服务端 position=0，本机也得回 0，否则下次点播放先出声再被硬跳拽回去；
+      //   2. 暂停期间别人拖了进度条，本机原来会一直停在旧位置。
+      this.settlePaused();
+    }
     if (sync) this.correctDrift();
+  }
+
+  /** 立刻停，不做淡出。只用于"位置本来就要变"的暂停（停止 / 暂停中跳转）。 */
+  pauseNow() {
+    this.stopFade();
+    this.resetRate();
+    this.fade = 1;
+    try {
+      if (!this.audio.paused) this.audio.pause();
+    } catch {}
+  }
+
+  /** 暂停状态下把播放头对齐到服务端位置（停止、或在暂停时被 seek 都会用到）。 */
+  settlePaused() {
+    const target = Number(this.now?.playback?.position);
+    if (!Number.isFinite(target)) return;
+    if (this.audio.readyState < 1) return;
+    if (Math.abs(this.audio.currentTime - target) < 0.5) return;
+    try {
+      this.audio.currentTime = Math.max(0, target);
+    } catch {}
   }
 
   correctDrift() {
@@ -633,10 +670,13 @@ export class Engine {
 
   /** 用户点「开启声音」时调用：浏览器要求必须由用户手势触发发声。 */
   async unlock() {
-    this.blocked = false;
+    // 注意顺序：这里到 play() 之间不能有任何 await。
+    // iOS 的 WebKit 只认「同一次点击、同一个调用栈」里的 play()，中间插一个异步边界
+    // 就等于没点过（这也是为什么浮窗必须自己调用，而不能经 BroadcastChannel 转发）。
     this.fade = 1;
     this.applyVolume();
     if (!this.now?.track?.src) {
+      // 没有可播的内容时不要清 blocked：清了按钮会消失，用户以为已经开好了
       this.emitStatus();
       return false;
     }
@@ -697,6 +737,17 @@ export class Engine {
     }
   }
 
+  /** 播放错误的可读原因：格式不支持要明说，别让用户对着「（4）」发呆。 */
+  audioErrorText() {
+    const e = this.audio.error;
+    if (!e) return "";
+    if (e.code === 4) return "这个音频格式本设备放不了（换成 mp3 / m4a / wav 试试）";
+    if (e.code === 3) return "音频解码失败，文件可能已损坏";
+    if (e.code === 2) return "音频加载中断，检查一下网络";
+    if (e.code === 1) return "播放被中断，重新点一次「开启声音」";
+    return `音频加载失败（${e.code}）`;
+  }
+
   emitStatus() {
     this.bus.post({
       t: "status",
@@ -712,7 +763,7 @@ export class Engine {
         hasToken: Boolean(this.token),
         claimError: this.claimError,
         volume: this.localVolume,
-        error: this.audio.error ? `音频加载失败（${this.audio.error.code}）` : "",
+        error: this.audioErrorText(),
         limits: this.limits,
       },
     });

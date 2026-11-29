@@ -19,6 +19,7 @@ runtime/*.exe
 
 # 本机 agent 工作目录：会话缓存（约 12MB），不属于项目
 .thincoder/
+.workbuddy/
 
 # 自己放的测试音乐（版权原因不进仓库）
 *.aac

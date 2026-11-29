@@ -223,6 +223,32 @@ async function main() {
     await gm.evaluate(`document.querySelector('[data-act="toggle"]').click()`);
     await sleep(900);
 
+    // ⏹️ 停止：进度回 0 且暂停，曲目留在原位；再点播放从开头开始
+    check("GM 有停止按钮", await gm.evaluate(`Boolean(document.querySelector('[data-act="stop"]'))`));
+    if (!(await roomNow()).playback.playing) {
+      await gm.evaluate(`document.querySelector('[data-act="toggle"]').click()`);
+      await sleep(700);
+    }
+    await gm.evaluate(`document.querySelector('[data-act="stop"]').click()`);
+    await sleep(900);
+    const stoppedNow = await roomNow();
+    const stopTrackId = stoppedNow.playback.trackId;
+    check(
+      "点停止会暂停并回到开头",
+      !stoppedNow.playback.playing && stoppedNow.playback.position < 0.2,
+      JSON.stringify(stoppedNow.playback)
+    );
+    check("停止不换曲目", stopTrackId === (await roomNow()).playback.trackId, String(stopTrackId));
+    check("停止后面板显示已停止", (await gm.evaluate(`document.querySelector('.now .label')?.textContent || ""`)).includes("已停止"));
+    await gm.evaluate(`document.querySelector('[data-act="toggle"]').click()`);
+    await sleep(900);
+    const afterStopPlay = await roomNow();
+    check(
+      "停止后再播放从开头开始",
+      afterStopPlay.playback.playing && afterStopPlay.playback.position < 1.5,
+      JSON.stringify(afterStopPlay.playback)
+    );
+
     await gm.evaluate(`document.querySelectorAll('.row-main')[2].click()`);
     await sleep(900);
     check("点歌单切换曲目", (await roomNow()).playback.trackId === "ccc333");

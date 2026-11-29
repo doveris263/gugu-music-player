@@ -57,6 +57,51 @@ const CLIENT_TAG = (() => {
 
 export const tokenKey = (roomId) => `bard:token:${roomId}`;
 
+// ---------- 设备能力：谁来发声、能不能调音量 ----------
+/**
+ * 当前浏览器能不能改媒体音量。
+ * iOS / iPadOS 上 `volume` 是只读的（写什么都不生效，读回来恒为 1），
+ * Apple 文档原话是「音量始终由用户的物理按键控制」。所以这里实测一次，
+ * 不用 UA 猜：探针元素不插进文档、不联网、不解码，代价可以忽略。
+ */
+export function volumeSettable() {
+  try {
+    const probe = document.createElement("audio");
+    probe.volume = 0.5;
+    return Math.abs(probe.volume - 0.5) < 0.001;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 声音是不是必须由浮窗（popover）自己发出。
+ *
+ * 背景 iframe 永远收不到用户手势，而 WebKit（Safari / iOS 上所有浏览器）要求
+ * 有声媒体的第一次 play() 必须由「本文档内的手势」在同一调用栈里触发。
+ * 手势不跨文档、不跨 BroadcastChannel / setTimeout 这类异步边界，所以苹果设备上
+ * 后台页一定抛 NotAllowedError —— 只能让能收到点击的浮窗发声。
+ *
+ * 判据刻意保守：只有能确定是 iOS / iPadOS 时才为真，宁可漏掉 Mac Safari
+ * （维持现状，只是没修好），也不能把安卓误判进来（会退化成关面板即静音）。
+ * 三个信号：
+ *   1. UA 里有 iPad / iPhone / iPod；
+ *   2. iPad 的「桌面模式」UA 会伪装成 MacIntel，用触摸点数兜底；
+ *   3. 音量写不进去 + 有触摸屏（苹果的只读音量是硬特征，再叠一层触摸防误伤）。
+ */
+export function panelOwnsAudio() {
+  try {
+    const ua = String(navigator.userAgent || "");
+    if (/iPad|iPhone|iPod/.test(ua)) return true;
+    const touch = (navigator.maxTouchPoints || 0) > 0;
+    if (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1) return true;
+    return touch && !volumeSettable();
+  } catch {
+    return false;
+  }
+}
+
+
 async function parse(res) {
   const raw = await res.text();
   let body = null;

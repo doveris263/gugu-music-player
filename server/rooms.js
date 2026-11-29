@@ -276,6 +276,8 @@ export class Store {
         }
         return this.step(roomId, 1, true);
       case "stop":
+        // 保留 trackId，只把进度归零并暂停：界面上「停止」的语义是回到这首的开头，
+        // 不是清空当前曲目（清空是 playlist clear 的事）。再点播放从 0 开始。
         p.playing = false;
         p.position = 0;
         bump();

@@ -289,6 +289,27 @@ check("拖到结尾后单曲循环会重新开始", () => {
 });
 await cmd({ type: "settings", loop: "list" });
 await cmd({ type: "settings", loop: "list" });
+console.log("\n[5f] 停止：进度归零、保持暂停、曲目不变");
+const stopTrackBefore = (await json(await fetch(`${BASE}/api/rooms/${ROOM}/now`))).body.playback.trackId;
+await cmd({ type: "play" });
+await cmd({ type: "seek", position: 0.6 });
+const seqBeforeStop = (await json(await fetch(`${BASE}/api/rooms/${ROOM}/now`))).body.playback.seq;
+await cmd({ type: "stop" });
+const afterStop = (await json(await fetch(`${BASE}/api/rooms/${ROOM}/now`))).body.playback;
+check("停止后暂停", () => assert.equal(afterStop.playing, false));
+check("停止后进度回到 0", () => assert.ok(afterStop.position < 0.2, `实际 ${afterStop.position}`));
+check("停止不换曲目", () => assert.equal(afterStop.trackId, stopTrackBefore));
+check("停止会推进 seq（客户端才知道要重置）", () => assert.ok(afterStop.seq > seqBeforeStop, `${seqBeforeStop} → ${afterStop.seq}`));
+await sleep(400);
+const stillStopped = (await json(await fetch(`${BASE}/api/rooms/${ROOM}/now`))).body.playback;
+check("停止后不会自己走时间轴", () => assert.ok(stillStopped.position < 0.2, `实际 ${stillStopped.position}`));
+await cmd({ type: "play" });
+await sleep(300);
+const afterStopPlay = (await json(await fetch(`${BASE}/api/rooms/${ROOM}/now`))).body.playback;
+check("停止后再播放从开头开始", () => {
+  assert.equal(afterStopPlay.playing, true);
+  assert.ok(afterStopPlay.position < 1.5, `应该从头开始，实际 ${afterStopPlay.position}`);
+});
 console.log("\n[6] SSE 分流");
 const gmFrames = [];
 const ac = new AbortController();

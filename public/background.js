@@ -1,8 +1,14 @@
 // 后台引擎入口（manifest 的 background_url）。负责真正发声，浮窗只做界面。
-import { initOBR } from "./lib.js";
+import { initOBR, panelOwnsAudio } from "./lib.js";
 import { Engine } from "./engine.js";
 
 async function main() {
+  // 苹果设备（iOS / iPadOS）上后台 iframe 永远拿不到用户手势，而有声媒体第一次
+  // play() 必须由本文档内的手势同步触发 —— 这里一定抛 NotAllowedError。
+  // 所以后台干脆不启动，把发声交给能收到点击的浮窗（自愈逻辑在 app.js 的 boot）。
+  // 判据为 false 的平台（安卓 / 桌面）行为完全不变：仍是后台发声、关面板不断。
+  if (panelOwnsAudio()) return console.info("[bard] 本设备由浮窗发声，后台引擎不启动");
+
   const { OBR, role, roomId, attempts } = await initOBR();
   if (!roomId) return console.warn("[bard] 没有房间号，后台引擎不启动");
 
