@@ -293,62 +293,170 @@ async function ensureCloudflared() {
   }
 }
 
-async function startTunnel() {
-  if (!(await ensureCloudflared())) return "";
-  say(c.dim + "  正在建立公网隧道…" + c.reset);
+// 单次尝试：起一个 cloudflared，等它打印 trycloudflare 地址
+function cfLine(line) {
+  return String(line)
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, "")
+    .trim()
+    .slice(0, 180);
+}
 
-  const tunnel = spawn(cfPath, ["tunnel", "--url", `http://localhost:${PORT}`, "--no-autoupdate"], {
-    cwd: ROOT,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  children.push(tunnel);
-
+function tryTunnelOnce(timeoutMs) {
   return new Promise((resolve) => {
+    const tunnel = spawn(cfPath, ["tunnel", "--url", `http://localhost:${PORT}`, "--no-autoupdate"], {
+      cwd: ROOT,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    children.push(tunnel);
+
     let settled = false;
+    let lastErr = "";
+    const done = (url) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!url) {
+        try { tunnel.kill(); } catch {}
+      }
+      resolve({ url: url || "", err: lastErr });
+    };
     const onData = (chunk) => {
       const text = chunk.toString();
-      const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text);
-      if (m && !settled) {
-        settled = true;
-        resolve(m[0]);
+      for (const raw of text.split(/\r?\n/)) {
+        if (!raw.trim()) continue;
+        if (/ERR|failed|error|denied/i.test(raw)) lastErr = cfLine(raw);
       }
+      const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text);
+      if (m) done(m[0]);
     };
     tunnel.stdout.on("data", onData);
     tunnel.stderr.on("data", onData);
-    setTimeout(() => {
-      if (!settled) resolve("");
-    }, 25000);
-    tunnel.on("exit", () => {
-      if (!settled) resolve("");
+    const timer = setTimeout(() => done(""), timeoutMs);
+    tunnel.on("exit", () => done(""));
+    tunnel.on("error", (err) => {
+      lastErr = String(err.message || err);
+      done("");
     });
   });
 }
 
+// 公网地址刚生成时还不可达，确认一下再交给用户
+async function probePublic(base, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 5000);
+      const res = await fetch(`${base}/api/health`, { signal: ctl.signal });
+      clearTimeout(t);
+      if (res.ok) return true;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return false;
+}
+
+async function startTunnel() {
+  if (!(await ensureCloudflared())) return { url: "", err: "cloudflared 缺失（自动下载失败）" };
+  say(c.dim + "  正在建立公网隧道…" + c.reset);
+
+  const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 40000);
+  const attempts = Number(process.env.GUGU_TUNNEL_RETRY || 2);
+  let last = { url: "", err: "" };
+
+  for (let i = 1; i <= attempts; i++) {
+    if (i > 1) {
+      say(c.yellow + `  第 ${i - 1} 次没连上，正在重试…` + c.reset);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    last = await tryTunnelOnce(perTry);
+    if (last.url) {
+      say(c.dim + "  正在确认公网地址可用…" + c.reset);
+      if (await probePublic(last.url)) return last;
+      // 地址生成了但公网还没生效：仍然返回，交给下面提示「等一会儿再装」
+      return { url: last.url, err: "", notReady: true };
+    }
+  }
+  return last;
+}
+
+let tunnelReady = false;
+let tunnelErr = "";
 if (WANT_TUNNEL) {
-  publicUrl = await startTunnel();
+  const r = await startTunnel();
+  publicUrl = r.url;
+  tunnelErr = r.err;
+  tunnelReady = Boolean(r.url) && !r.notReady;
 }
 
 // ---------- 4. 结果 ----------
 const localBase = `http://localhost:${PORT}`;
-const installUrl = (publicUrl || localBase) + "/manifest.json";
+const localUrl = `${localBase}/manifest.json`;
+const hasPublic = Boolean(publicUrl);
+const installUrl = hasPublic ? `${publicUrl}/manifest.json` : "";
 
-try {
-  fs.mkdirSync(BIN_DIR, { recursive: true });
-  fs.writeFileSync(path.join(BIN_DIR, "last-url.txt"), installUrl + "\n", "utf8");
-} catch {}
+// 只有拿到公网地址才写 last-url.txt：本地地址对玩家没意义，也不该被当成安装地址
+if (hasPublic) {
+  try {
+    fs.mkdirSync(BIN_DIR, { recursive: true });
+    fs.writeFileSync(path.join(BIN_DIR, "last-url.txt"), installUrl + "\n", "utf8");
+  } catch {}
+}
 
-const copied = copyToClipboard(installUrl);
-
-say("");
-say(`  ${c.bold}扩展安装地址${c.reset}` + (copied ? `  ${c.green}（已自动复制到剪贴板）${c.reset}` : ""));
-say("");
-// 这一行只有地址本身：无缩进、无边框、无尾部补空格。
-// 三击即可整行选中，复制出来不会带上空格。
-say(`${c.cyan}${c.bold}${installUrl}${c.reset}`);
-say("");
-say(`  ${c.bold}安装方法${c.reset}：左下角三个点 → Extension → 右上角加号 → 粘贴`);
-say(`  ${c.dim}（地址已复制，直接粘贴即可；没复制成功就三击上面那行地址）${c.reset}`);
-say("");
+if (hasPublic) {
+  const copied = copyToClipboard(installUrl);
+  say("");
+  if (!tunnelReady) {
+    say(`  ${c.yellow}地址已生成，但公网还没完全生效${c.reset}`);
+    say(`  ${c.dim}等 10～30 秒再粘进扩展；粘进去打不开就等一会儿重试一次。${c.reset}`);
+    say("");
+  }
+  say(`  ${c.bold}扩展安装地址${c.reset}` + (copied ? `  ${c.green}（已自动复制到剪贴板）${c.reset}` : ""));
+  say("");
+  // 这一行只有地址本身：无缩进、无边框、无尾部补空格。
+  // 三击即可整行选中，复制出来不会带上空格。
+  say(`${c.cyan}${c.bold}${installUrl}${c.reset}`);
+  say("");
+  say(`  ${c.bold}安装方法${c.reset}：左下角三个点 → Extension → 右上角加号 → 粘贴`);
+  say(`  ${c.dim}（地址已复制，直接粘贴即可；没复制成功就三击上面那行地址）${c.reset}`);
+  say("");
+} else if (WANT_TUNNEL) {
+  say("");
+  say(`  ${c.red}${c.bold}公网隧道没连上${c.reset}${c.red} —— 这个插件现在只有你自己能打开，玩家那边是空的${c.reset}`);
+  const limited = /429|rate limit|Tunnelstore/i.test(tunnelErr);
+  const netBad = /dial tcp|timeout|no such host|connection refused|network is unreachable|EOF/i.test(tunnelErr);
+  const why = limited
+    ? "Cloudflare 拒绝了这次建隧道（同一个网络短时间内建得太多）"
+    : netBad
+      ? "这台电脑连不上 Cloudflare（多半是代理、加速器或防火墙拦了）"
+      : "cloudflared 没能建起隧道";
+  const steps = limited
+    ? [
+        "1. 等 1～3 分钟，再运行一次「点这个启动程序」",
+        "2. 急着用就换手机热点，马上就能建起来",
+        "3. 这是 Cloudflare 对免费隧道的临时限流，和插件本身无关",
+      ]
+    : [
+        "1. 关掉代理、加速器、VPN，再运行一次「点这个启动程序」",
+        "2. 还不行就换手机热点试一次（能连上 Cloudflare 就行）",
+        "3. 公司/学校网络经常把 cloudflared 拦掉，换网络最快",
+      ];
+  say(`  ${c.dim}原因：${why}${c.reset}`);
+  if (tunnelErr) say(`  ${c.dim}${tunnelErr}${c.reset}`);
+  say("");
+  say(`  ${c.bold}怎么办${c.reset}`);
+  for (const s of steps) say(`  ${c.dim}${s}${c.reset}`);
+  say("");
+  say(`  ${c.dim}下面这个只能这台电脑打开，不要拿它装到房间里：${localUrl}${c.reset}`);
+  say("");
+} else {
+  say("");
+  say(`  ${c.yellow}本机模式${c.reset}${c.dim}（没开公网隧道，只有这台电脑能访问）${c.reset}`);
+  say("");
+  say(`${c.cyan}${c.bold}${localUrl}${c.reset}`);
+  say("");
+}
 say(`  ${c.dim}提示：这个窗口要一直开着；关掉或重启后地址会变，需要重新安装一次。${c.reset}`);
 say("");
 

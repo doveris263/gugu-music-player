@@ -1,11 +1,13 @@
 {
   "name": "obr-bard",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "license": "MIT",
   "description": "Owlbear Rodeo 房间音乐插件：GM 播放本地音乐 / B 站音频，全房间同步收听",
-  "engines": { "node": ">=18.17" },
+  "engines": {
+    "node": ">=18.17"
+  },
   "scripts": {
     "start": "node server/index.js",
     "vendor": "node tools/vendor-sdk.mjs",
