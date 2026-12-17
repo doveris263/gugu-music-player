@@ -30,6 +30,7 @@ const warn = [];
 for (const [dir, why] of [
   ["data", "房间存档与服务日志（含 GM 控制令牌、隧道地址）"],
   [".bin", "隧道程序与上次的公网地址（50MB+）"],
+  ["错误日志.md", "运行时生成的错误报告文件（发布前无需打包）"],
 ]) {
   if (fs.existsSync(path.join(ROOT, dir))) {
     warn.push(`目录 ${dir}/ 存在 —— ${why}。.gitignore 会排除它，但 GitHub 网页拖拽上传不会！`);
@@ -113,7 +114,12 @@ if (fs.existsSync(manPath)) {
   if (bad.length) fatal.push(`public/manifest.json 用了根路径（${bad.join("、")}），放到 GitHub Pages 子路径会失效`);
 }
 
-// ---------- 5. 许可证 ----------\nif (!fs.existsSync(path.join(ROOT, "LICENSE"))) {\n  warn.push("缺少 LICENSE 文件 —— 没有它默认保留所有权利，别人无法合法复用");\n}\n\n// ---------- 输出 ----------
+// ---------- 5. 许可证 ----------
+if (!fs.existsSync(path.join(ROOT, "LICENSE"))) {
+  warn.push("缺少 LICENSE 文件 —— 没有它默认保留所有权利，别人无法合法复用");
+}
+
+// ---------- 输出 ----------
 const line = (s) => console.log(s);
 line("");
 line(`  发布自检：${ROOT}`);

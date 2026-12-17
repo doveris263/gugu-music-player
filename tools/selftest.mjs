@@ -424,7 +424,7 @@ check("2 秒曲目播完自动切下一首", () => assert.equal(advanced.body.pl
     cwd: root,
     encoding: "utf8",
     timeout: 40000,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, NO_COLOR: "1", DATA_DIR: DATA },
   });
   const out = (r.stdout || "") + (r.stderr || "");
   check("端口被占用时给出可读提示，而不是抛 ReferenceError", () => {
@@ -436,6 +436,59 @@ check("2 秒曲目播完自动切下一首", () => assert.equal(advanced.body.pl
   });
   check("端口被占用时以非零码退出", () => assert.notEqual(r.status, 0));
   await new Promise((r2) => blocker.close(r2));
+}
+
+console.log("\n[9] 错误日志.md 与长轮询 seq");
+{
+  const seqRoom = "seqtest1";
+  const claimRes = await json(
+    await fetch(`${BASE}/api/rooms/${seqRoom}/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: "gm-seq", name: "GMSEQ" }),
+    })
+  );
+  const sTok = claimRes.body.token;
+  const s0 = (await json(await fetch(`${BASE}/api/rooms/${seqRoom}/now`))).body.playback.seq;
+  const addRes = await json(
+    await fetch(`${BASE}/api/rooms/${seqRoom}/tracks?name=${encodeURIComponent("seq测试.wav")}&duration=1`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sTok}` },
+      body: wav(1),
+    })
+  );
+  const s1 = (await json(await fetch(`${BASE}/api/rooms/${seqRoom}/now`))).body.playback.seq;
+  check("添加曲目会递增 playback.seq（长轮询即时刷新）", () => assert.ok(s1 > s0, `${s0} -> ${s1}`));
+  await fetch(`${BASE}/api/rooms/${seqRoom}/tracks/${addRes.body.track.id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${sTok}` },
+  });
+  const s2 = (await json(await fetch(`${BASE}/api/rooms/${seqRoom}/now`))).body.playback.seq;
+  check("删除非当前播放曲目也会递增 playback.seq", () => assert.ok(s2 > s1, `${s1} -> ${s2}`));
+
+  const fakeWinPath = ["C:", "Users", "TestUser", "test.js"].join("\\");
+  await fetch(`${BASE}/api/report`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      kind: "js-error",
+      client: "testcli",
+      href: `http://127.0.0.1:${PORT}/?token=secret1234567890abcdef`,
+      detail: { message: `Bearer supersecrettoken123456 ${fakeWinPath} 出错`, stack: "Error: boom\n    at test.js:1:1" },
+      at: Date.now(),
+    }),
+  });
+  const errMdPath = path.join(DATA, "错误日志.md");
+  check("出现错误时自动生成 错误日志.md 且已完成脱敏", () => {
+    assert.ok(fs.existsSync(errMdPath), "缺少 错误日志.md");
+    const md = fs.readFileSync(errMdPath, "utf8");
+    assert.ok(md.includes("给豆包 / AI 的排查说明"), "缺少给豆包的说明段");
+    assert.ok(md.includes("Error: boom"), "缺少堆栈");
+    assert.ok(!md.includes("secret1234567890abcdef"), "URL token 未脱敏");
+    assert.ok(!md.includes("supersecrettoken123456"), "Bearer token 未脱敏");
+    assert.ok(!md.includes("TestUser"), "Windows 用户名未脱敏");
+    assert.ok(md.includes("<REDACTED>") && md.includes("<USER>"), "缺少脱敏占位符");
+  });
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);

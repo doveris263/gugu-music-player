@@ -25,11 +25,12 @@
          这里先录下来，SDK 就绪后由 lib.js 回放。 -->
     <script>
       window.__bardMessages = [];
-      window.addEventListener("message", function (e) {
+      window.__bardMsgHandler = function (e) {
         try {
           window.__bardMessages.push({ data: e.data, origin: e.origin });
         } catch (_) {}
-      });
+      };
+      window.addEventListener("message", window.__bardMsgHandler);
     </script>
 
     <!-- 也可以用 ?api=https://your-server 临时覆盖 -->

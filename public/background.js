@@ -1,6 +1,8 @@
 // 后台引擎入口（manifest 的 background_url）。负责真正发声，浮窗只做界面。
-import { initOBR, panelOwnsAudio } from "./lib.js";
+import { initOBR, panelOwnsAudio, installGlobalErrorHooks } from "./lib.js";
 import { Engine } from "./engine.js";
+
+installGlobalErrorHooks("background");
 
 async function main() {
   // 苹果设备（iOS / iPadOS）上后台 iframe 永远拿不到用户手势，而有声媒体第一次
@@ -16,9 +18,16 @@ async function main() {
   await engine.start();
 
   OBR.player.onChange?.((p) => {
-    if (p?.role && p.role !== engine.role) {
+    if (!p?.role || p.role === engine.role) return;
+    if (p.role === "GM") {
+      engine.role = "GM";
+      engine.manualOwner = false;
+      engine.startGmLoops();
+      engine.ensureOwner();
+      engine.emitStatus();
+    } else if (!engine.manualOwner) {
       engine.role = p.role;
-      if (engine.role === "GM") engine.ensureOwner();
+      engine.stopGmLoops();
       engine.emitStatus();
     }
   });

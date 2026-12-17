@@ -1,8 +1,10 @@
 // 浮窗界面：GM 看到控制台，玩家只看到「正在播放 + 自己的音量」。
-import { initOBR, createBus, apiGet, apiPost, apiBase, uploadTrack, mediaDuration, lsGet, lsSet, lsDel, tokenKey, report, volumeSettable } from "./lib.js";
+import { initOBR, createBus, apiGet, apiPost, apiBase, uploadTrack, mediaDuration, lsGet, lsSet, lsDel, tokenKey, report, volumeSettable, installGlobalErrorHooks } from "./lib.js";
 import { Engine } from "./engine.js";
 
-window.__appBuild = "build-stop-1";
+installGlobalErrorHooks("popover");
+
+window.__appBuild = "build-1.2.2";
 
 /**
  * 本设备能不能改媒体音量。iOS / iPadOS 上 volume 是只读的，
@@ -232,12 +234,19 @@ function render(force) {
       drf: Math.round(Number(S.status.drift ?? 0)),
       connected: S.status.connected,
       hasToken: S.status.hasToken,
+      needsKey: Boolean(S.status.needsKey),
+      kind: S.status.kind || "",
+      rate: Number(S.status.rate ?? 1).toFixed(2),
+      masterVol: Math.round((S.now?.playback?.volume ?? 1) * 100),
       hide: S.state?.settings?.hideTitle,
       err: S.status.error,
       owner: Boolean(S.now?.owner),
       folderTab: S.folderTab,
       folders: (S.state?.folders || []).join("|"),
       fmap: (S.state?.playlist || []).map((t) => t.folder || "").join("|"),
+      openFolderFor: S.openFolderFor || "",
+      creatingFolder: Boolean(S.creatingFolder),
+      ask: S.ask?.text || "",
     });
     if (!force && sig === lastSig) return updateLive();
     lastSig = sig;
@@ -252,18 +261,27 @@ function render(force) {
   });
 }
 
+function adminKeyHtml() {
+  if (!((S.status.needsKey || /密钥/.test(S.claimError || "")) && !S.status.hasToken)) return "";
+  return `<div class="row2" style="margin-bottom:10px"><input class="input" id="admin-key" type="password" placeholder="输入主持密钥（--admin-key）" value="${esc(
+    lsGet("bard:adminKey", "") || ""
+  )}" /><button class="btn primary" data-act="submit-key">验证</button></div>`;
+}
+
 function noticeHtml() {
+  let html = "";
   if (S.notice) {
-    return `<div class="notice ${S.notice.kind || ""}">${S.notice.kind === "err" ? icon("alert") : ""}<span>${esc(
+    html = `<div class="notice ${S.notice.kind || ""}">${S.notice.kind === "err" ? icon("alert") : ""}<span>${esc(
       S.notice.text
     )}</span><button class="x" data-act="dismiss">×</button></div>`;
-  }
-  if (S.role === "GM" && S.claimError)
-    return `<div class="notice err">${icon("alert")}<span>${esc(
+  } else if (S.role === "GM" && S.claimError) {
+    html = `<div class="notice err">${icon("alert")}<span>${esc(
       S.claimError
     )}</span><button class="x" data-act="reclaim" title="重新取得控制权">↻</button></div>`;
-  if (S.status.error) return `<div class="notice err">${icon("alert")}<span>${esc(S.status.error)}</span></div>`;
-  return "";
+  } else if (S.status.error) {
+    html = `<div class="notice err">${icon("alert")}<span>${esc(S.status.error)}</span></div>`;
+  }
+  return html + adminKeyHtml();
 }
 
 function nowCard(seekable) {
@@ -415,7 +433,7 @@ function listView(list) {
         ? `<div class="folder-menu">${["", ...folders]
             .map(
               (f) =>
-                `<button class="chip ${(t.folder || "") === f ? "active" : ""}" data-act="set-folder" data-id="${esc(t.id)}" data-folder="${esc(f)}" onclick="window.__bardSetFolder(this)">${esc(f || "未分类")}</button>`
+                `<button class="chip ${(t.folder || "") === f ? "active" : ""}" data-act="set-folder" data-id="${esc(t.id)}" data-folder="${esc(f)}">${esc(f || "未分类")}</button>`
             )
             .join("")}<button class="chip chip-add" data-act="folder-new">＋</button></div>`
         : "";
@@ -556,6 +574,7 @@ function playerView() {
       : ""
   }
   ${S.status.blocked ? `<button class="unlock" data-act="unlock">${icon("volume")}开启声音</button>` : ""}
+  ${canClaim ? adminKeyHtml() : ""}
   ${
     canClaim
       ? `<button class="btn block" data-act="reclaim" style="margin-bottom:12px">我是主持，取得播放控制权</button>`
@@ -727,6 +746,7 @@ async function command(body) {
     }
   } catch (err) {
     diag("服务器", err.message);
+    report("api-error", { cmd: body?.type, status: err?.status, message: err?.message || String(err) });
     // 403/401 不是用户做错了什么：这个房间正被另一个窗口控制。把话说明白，别把服务端原文丢给他。
     if (err.status === 401 || err.status === 403) {
       if (!S.claimError) S.claimError = describeOwnerBlock(err);
@@ -737,12 +757,14 @@ async function command(body) {
   }
 }
 
-/** 把曲目移到某个分类。单独成函数是为了出错时能上报，便于排查。 */
+/** 把曲目移到某个分类：统一收起菜单、反馈结果并上报异常。 */
 async function moveTrackTo(trackId, folder) {
+  S.openFolderFor = null;
+  render(true);
   const t = token();
   if (!t) {
     report("folder-move", { ok: false, error: "no-token", trackId, folder });
-    return toast("还没有控制权", "err");
+    return toast("还没有控制权，先点「取得播放控制权」", "err");
   }
   try {
     const res = await apiPost(
@@ -754,10 +776,11 @@ async function moveTrackTo(trackId, folder) {
       S.state = res.state;
       render(true);
     }
+    toast(folder ? `已归到「${folder}」` : "已移出分类");
     report("folder-move", { ok: true, trackId, folder });
   } catch (err) {
     report("folder-move", { ok: false, error: err.message, trackId, folder });
-    toast(err.message, "err");
+    toast(`归类失败：${err.message}`, "err");
   }
 }
 // 内联 onclick 直接调用，避免事件委托在某些环境下收不到（也更好调试）
@@ -806,23 +829,8 @@ window.__bardLoop = async () => {
   }
 };
 window.__bardSetFolder = (el) => {
-  // 先取值再重绘（重绘会替换掉这个按钮元素）
-  const folder = el.dataset.folder || "";
-  const trackId = el.dataset.id;
-  S.openFolderFor = null;
-  render(true);
-  // 走和所有按钮相同的指令通道，并且不论成败都给出可见反馈
-  const t = token();
-  if (!t) return toast("还没有控制权，先点「取得播放控制权」", "err");
-  apiPost(`/api/rooms/${encodeURIComponent(S.roomId)}/command`, { type: "track.folder", trackId, folder }, t)
-    .then((res) => {
-      if (res?.state) {
-        S.state = res.state;
-        render(true);
-      }
-      toast(folder ? `已归到「${folder}」` : "已移出分类");
-    })
-    .catch((err) => toast(`归类失败：${err.message}`, "err"));
+  if (!el?.dataset) return;
+  moveTrackTo(el.dataset.id, el.dataset.folder || "");
 };
 async function refreshState() {
   if (!token()) return;
@@ -955,6 +963,7 @@ async function addBilibili() {
     await refreshState();
   } catch (err) {
     diag(isBili ? "B 站解析" : "链接添加", err.message);
+    report(isBili ? "bili-error" : "url-error", { message: err?.message || String(err), status: err?.status, url });
     toast(err.message, "err");
   } finally {
     S.busy = "";
@@ -1212,6 +1221,7 @@ function showFailCard(file, err) {
     timeText: fmtTime(new Date()),
   };
   diag("上传", `${S.failCard.name}（${phaseText}）：${S.failCard.reason}`);
+  report("upload-error", { fileName: file?.name, size: file?.size, phase, pct: err?.pct, message: S.failCard.reason });
   render(true);
 }
 
@@ -1264,6 +1274,14 @@ document.addEventListener("click", (ev) => {
     return;
   } else if (act === "diag-clear") S.diag = [];
   else if (act === "reclaim") claim();
+  else if (act === "submit-key") {
+    const key = (document.getElementById("admin-key")?.value || "").trim();
+    if (!key) return toast("请输入主持密钥", "warn");
+    lsSet("bard:adminKey", key);
+    bus?.post({ t: "claim", adminKey: key });
+    toast("正在验证密钥…", "info", 2500);
+    return;
+  }
   else if (act === "release") {
     askConfirm("让出控制权？其他 GM 可以接管。", null, "release");
   } else if (act === "seek") {
@@ -1684,10 +1702,11 @@ function onBus(msg) {
 
 boot().catch((err) => {
   console.error(err);
+  report("boot-error", { message: err?.message || String(err), stack: err?.stack || "" });
   const view = document.getElementById("view");
   if (view) {
     view.innerHTML = `<div class="notice err">${icon("alert")}<span>扩展初始化失败：${esc(
       err.message || err
-    )}</span></div><button class="btn primary block" onclick="location.reload()">重新加载</button>`;
+    )}（详情已写入服务端 错误日志.md，可发给豆包排查）</span></div><button class="btn primary block" onclick="location.reload()">重新加载</button>`;
   }
 });

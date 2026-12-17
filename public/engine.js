@@ -68,9 +68,17 @@ export class Engine {
     this.stopped = false;
     this.claimError = "";
     this.fade = 1;
+    this.fadeTimer = null;
     this.localVolume = clamp(Number(lsGet("bard:vol", 0.85)));
     this.reportedFor = "";
     this.polling = false;
+    this.longPolling = false;
+    this.pollGen = 0;
+    this.longPollCtrl = null;
+    this.manualOwner = false;
+    this.needsKey = false;
+    this.sseErrorReported = false;
+    this.pollErrStreak = 0;
     this.settleUntil = 0;
     this.pollTimer = null;
     // ?sync=poll 可强制走轮询（调试/被代理缓冲时用）
@@ -122,11 +130,14 @@ export class Engine {
    * 界面只发意图，认领、建连、心跳都在引擎里做——否则界面上一改角色，
    * 下一条引擎状态又会把它覆盖回玩家（之前那个「点了又被打回」就是这原因）。
    */
-  async becomeOwner() {
+  async becomeOwner(adminKey) {
     if (this.stopped) return;
+    if (typeof adminKey === "string" && adminKey.trim()) lsSet("bard:adminKey", adminKey.trim());
+    this.manualOwner = true;
     this.role = "GM";
-    await this.ensureOwner();
+    await this.ensureOwner(adminKey);
     if (!this.token) {
+      this.manualOwner = false;
       this.role = "PLAYER";
       this.emitStatus();
       return;
@@ -140,6 +151,7 @@ export class Engine {
   /** 主动让出：先停掉心跳，否则会自动把控制权抢回来。 */
   async releaseOwnership() {
     const t = this.token;
+    this.manualOwner = false;
     this.stopGmLoops();
     this.token = "";
     lsDel(tokenKey(this.roomId));
@@ -159,25 +171,25 @@ export class Engine {
     this.timers.forEach(clearInterval);
     this.timers = [];
     this.stopGmLoops();
-    clearTimeout(this.sseWatch);
+    this.stopFade();
+    this.closeSse();
     this.stopPolling();
-    try {
-      this.es?.close();
-    } catch {}
     this.halt();
     this.bus.post({ t: "engine-stopped", kind: this.kind });
     this.bus.close();
   }
 
   // ---------- 主持权 ----------
-  async ensureOwner() {
+  async ensureOwner(adminKey) {
     try {
       const name = await this.OBR.player.getName().catch(() => "DM");
+      const key = typeof adminKey === "string" && adminKey.trim() ? adminKey.trim() : lsGet("bard:adminKey", "") || "";
       const res = await apiPost(`/api/rooms/${encodeURIComponent(this.roomId)}/claim`, {
         role: "GM",
         clientId: this.clientId,
         name,
         token: this.token,
+        ...(key ? { adminKey: key } : {}),
       });
       if (res?.token) {
         this.token = res.token;
@@ -230,8 +242,10 @@ export class Engine {
         formats: Array.isArray(data.formats) ? data.formats : [],
       };
       // 上限与格式变了也要推一次：60 秒重取回来的新值不送到界面，等于白取
-      const limitsChanged = JSON.stringify(this.limits) !== JSON.stringify(nextLimits);
+      const nextNeedsKey = Boolean(data.needsKey);
+      const limitsChanged = JSON.stringify(this.limits) !== JSON.stringify(nextLimits) || this.needsKey !== nextNeedsKey;
       this.limits = nextLimits;
+      this.needsKey = nextNeedsKey;
       if (!this.connected) {
         this.connected = true;
         this.emitStatus();
@@ -251,10 +265,19 @@ export class Engine {
   }
 
   // ---------- 同步流 ----------
-  connect() {
+  closeSse() {
+    clearTimeout(this.sseWatch);
+    this.sseWatch = null;
     try {
       this.es?.close();
     } catch {}
+    this.es = null;
+  }
+
+  connect() {
+    this.closeSse();
+    this.stopPolling();
+    this.sseErrorReported = false;
     if (this.forcePoll) return this.startPolling();
     if (this.forceLong) return this.startLongPoll("forced");
 
@@ -262,11 +285,8 @@ export class Engine {
     const es = new EventSource(`${apiBase()}/api/rooms/${encodeURIComponent(this.roomId)}/events${qs}`);
     this.es = es;
     this.gotSseData = false;
-    // 看门狗放在建连之后就开始计时：有些代理连 onopen 都不及时给，
-    // 不能把兜底挂在 onopen 里。
-    clearTimeout(this.sseWatch);
     this.sseWatch = setTimeout(() => {
-      if (!this.gotSseData) this.startLongPoll("sse-buffered");
+      if (!this.gotSseData && this.es === es) this.startLongPoll("sse-buffered");
     }, 2500);
     es.addEventListener("now", (ev) => {
       this.gotSseData = true;
@@ -285,22 +305,29 @@ export class Engine {
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) {
         this.connected = false;
+        if (!this.sseErrorReported) {
+          this.sseErrorReported = true;
+          report("sse-error", { kind: this.kind, roomId: this.roomId, message: "SSE 连接被关闭" });
+        }
         this.emitStatus();
       }
     };
   }
 
-  /** 轮询兜底：每秒拉一次「现在该播什么」，走到哪都通。 */
+  /** 轮询兜底：每 400ms 拉一次「现在该播什么」，走到哪都通。 */
   startPolling(reason) {
     if (this.polling || this.stopped) return;
+    this.closeSse();
     this.polling = true;
+    this.pollErrStreak = 0;
     report("sync-fallback", { kind: this.kind, reason: reason || "forced" });
 
     const room = encodeURIComponent(this.roomId);
     const tick = async () => {
-      if (this.stopped) return;
+      if (this.stopped || !this.polling) return;
       try {
         const now = await (await fetch(`${apiBase()}/api/rooms/${room}/now`, { cache: "no-store" })).json();
+        this.pollErrStreak = 0;
         this.connected = true;
         this.onNow(now);
         if (this.role === "GM" && this.token) {
@@ -310,7 +337,11 @@ export class Engine {
             this.bus.post({ t: "state", state });
           }
         }
-      } catch {
+      } catch (err) {
+        this.pollErrStreak++;
+        if (this.pollErrStreak === 3) {
+          report("sync-error", { kind: this.kind, mode: "poll", message: String(err?.message || err) });
+        }
         this.connected = false;
         this.emitStatus();
       }
@@ -320,32 +351,39 @@ export class Engine {
   }
 
   stopPolling() {
+    this.pollGen += 1;
     clearInterval(this.pollTimer);
     this.pollTimer = null;
     this.polling = false;
-    this.settleUntil = 0;
     this.longPolling = false;
+    try {
+      this.longPollCtrl?.abort();
+    } catch {}
+    this.longPollCtrl = null;
+    this.settleUntil = 0;
   }
 
-  /**
-   * 长轮询：请求挂住等变化，服务端一有动作立刻回包，拿到就发下一个。
-   * 相比定时轮询的优点：不依赖定时器（后台标签页会被浏览器节流到 1 秒甚至更久），
-   * 延迟就是一次往返。
-   */
   async startLongPoll(reason) {
     if (this.longPolling || this.stopped) return;
+    this.closeSse();
     this.stopPolling();
     this.longPolling = true;
+    const runId = this.pollGen;
     report("sync-longpoll", { kind: this.kind, reason: reason || "forced" });
 
     const room = encodeURIComponent(this.roomId);
     let since = this.now?.playback?.seq ?? 0;
     let errors = 0;
-    while (!this.stopped && this.longPolling) {
+    while (!this.stopped && this.longPolling && this.pollGen === runId) {
+      const ctrl = new AbortController();
+      this.longPollCtrl = ctrl;
       try {
         const qs = new URLSearchParams({ since: String(since), t: "25000" });
         if (this.role === "GM" && this.token) qs.set("token", this.token);
-        const data = await (await fetch(`${apiBase()}/api/rooms/${room}/wait?${qs}`, { cache: "no-store" })).json();
+        const data = await (
+          await fetch(`${apiBase()}/api/rooms/${room}/wait?${qs}`, { cache: "no-store", signal: ctrl.signal })
+        ).json();
+        if (this.pollGen !== runId || !this.longPolling || this.stopped) break;
         errors = 0;
         if (typeof data.seq === "number") since = data.seq;
         if (data.now) this.onNow(data.now);
@@ -357,17 +395,21 @@ export class Engine {
           this.connected = true;
           this.emitStatus();
         }
-      } catch {
+      } catch (err) {
+        if (ctrl.signal.aborted || this.pollGen !== runId || !this.longPolling || this.stopped) break;
         errors++;
         if (this.connected) {
           this.connected = false;
           this.emitStatus();
         }
         if (errors >= 3) {
+          report("sync-error", { kind: this.kind, mode: "longpoll", message: String(err?.message || err) });
           this.longPolling = false;
           return this.startPolling("longpoll-failed");
         }
         await new Promise((r) => setTimeout(r, 1000));
+      } finally {
+        if (this.longPollCtrl === ctrl) this.longPollCtrl = null;
       }
     }
   }
@@ -594,6 +636,7 @@ export class Engine {
   }
 
   halt() {
+    this.stopFade();
     this.resetRate();
     this.src = "";
     this.pendingSeek = null;
@@ -618,6 +661,7 @@ export class Engine {
     const steps = Math.max(1, Math.round(ms / 40));
     let i = 0;
     this.fadeTimer = setInterval(() => {
+      if (this.stopped || this.audio.paused) return this.stopFade();
       i++;
       this.fade = Math.min(1, i / steps);
       this.applyVolume();
@@ -635,6 +679,7 @@ export class Engine {
     const steps = Math.max(1, Math.round(ms / 40));
     let i = 0;
     this.fadeTimer = setInterval(() => {
+      if (this.stopped) return this.stopFade();
       i++;
       this.fade = Math.max(0, 1 - i / steps);
       this.applyVolume();
@@ -673,6 +718,7 @@ export class Engine {
     // 注意顺序：这里到 play() 之间不能有任何 await。
     // iOS 的 WebKit 只认「同一次点击、同一个调用栈」里的 play()，中间插一个异步边界
     // 就等于没点过（这也是为什么浮窗必须自己调用，而不能经 BroadcastChannel 转发）。
+    this.stopFade();
     this.fade = 1;
     this.applyVolume();
     if (!this.now?.track?.src) {
@@ -761,6 +807,7 @@ export class Engine {
         drift: Math.round((this.audio.currentTime - (this.target() || 0)) * 10) / 10,
         rate: Number((this.audio.playbackRate || 1).toFixed(2)),
         hasToken: Boolean(this.token),
+        needsKey: this.needsKey,
         claimError: this.claimError,
         volume: this.localVolume,
         error: this.audioErrorText(),
@@ -782,7 +829,7 @@ export class Engine {
         this.unlock();
         break;
       case "claim":
-        this.becomeOwner();
+        this.becomeOwner(msg.adminKey);
         break;
       case "release":
         this.releaseOwnership();
@@ -806,19 +853,19 @@ export class Engine {
         }
         break;
       case "refresh":
-        // 拖完进度条让引擎立刻拉一次，不等下一个轮询周期
-        this.refreshNow();
+        // 拖完进度条让引擎立刻拉一次并强制对齐，不等下一个轮询周期或 3s 容差
+        this.refreshNow(true);
         break;
     }
   }
 
   /** 立刻取一次当前状态（拖动/操作后用，避免等一个轮询周期）。 */
-  async refreshNow() {
+  async refreshNow(forceSnap = false) {
     try {
       const now = await (await fetch(`${apiBase()}/api/rooms/${encodeURIComponent(this.roomId)}/now`, { cache: "no-store" })).json();
       const prevSeq = this.now?.playback?.seq;
       this.onNow(now);
-      if (now?.playback?.seq !== prevSeq) this.snap();
+      if (forceSnap || now?.playback?.seq !== prevSeq) this.snap();
     } catch {}
   }
 
@@ -831,6 +878,7 @@ export class Engine {
       try {
         this.audio.currentTime = Math.max(0, t);
         this.lastSeekAt = Date.now();
+        this.settleUntil = Date.now() + 2000;
       } catch {}
     }
   }

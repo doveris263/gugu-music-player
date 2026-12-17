@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
 
 import { Store, uid, cleanRoomId, cleanFolder, buildNow, buildState } from "./rooms.js";
-import { initLog, log, logError, logQuiet } from "./log.js";
+import { initLog, log, logError, logQuiet, recordError, isReportError, getErrorLogPath, sanitizeText } from "./log.js";
 import { resolveBilibili, refreshBilibili, BILI_HEADERS } from "./bilibili.js";
 import { checkForUpdate, downloadUpdate, getUpdateState, currentVersion } from "./update.js";
 
@@ -34,7 +34,27 @@ const PRELOAD = arg("preload", process.env.PRELOAD_FILE || "");
 const VERBOSE = argv.includes("--verbose") || process.env.VERBOSE === "1";
 
 const store = new Store(DATA_DIR);
-initLog(DATA_DIR);
+initLog(DATA_DIR, {
+  rootDir: ROOT,
+  version: currentVersion(),
+  meta: { port: PORT, host: HOST, needsKey: Boolean(ADMIN_KEY), preload: Boolean(PRELOAD), argv },
+});
+
+function writeFatalAndPrint(category, message, error, extra = {}) {
+  console.error(message);
+  if (error?.stack) console.error(error.stack);
+  const p = recordError({ category, source: "server/index.js", message, error, ...extra });
+  if (p) console.error(`  已生成详尽错误日志：${p}（可直接发给豆包等 AI 排查修复）`);
+}
+
+process.on("uncaughtException", (err) => {
+  writeFatalAndPrint("未捕获异常", `服务端未捕获异常：${err?.message || err}`, err);
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  const err = reason instanceof Error ? reason : new Error(String(reason));
+  writeFatalAndPrint("未处理的 Promise 拒绝", `服务端未处理的异步错误：${err.message}`, err);
+});
 
 // ---------- MIME / 上传白名单 ----------
 const MIME = {
@@ -415,6 +435,19 @@ route("POST", "/api/report", async (req, res) => {
     body = await readJson(req, 64 * 1024);
   } catch {}
   log("[前端上报] " + JSON.stringify(body));
+  if (isReportError(body?.kind, body?.detail)) {
+    const detail = body.detail && typeof body.detail === "object" ? body.detail : {};
+    recordError({
+      category: `前端:${body.kind || "error"}`,
+      source: `client:${body.client || "unknown"}`,
+      message: detail.message || detail.error || detail.reason || String(body.kind || "前端错误"),
+      error: detail.stack ? { message: detail.message || detail.error || String(body.kind), stack: detail.stack } : null,
+      code: detail.code || detail.name || undefined,
+      status: detail.status || undefined,
+      route: body.href ? sanitizeText(body.href, 200) : "",
+      context: { kind: body.kind, client: body.client, at: body.at, detail },
+    });
+  }
   cors(req, res);
   res.writeHead(204);
   res.end();
@@ -746,20 +779,49 @@ route("POST", "/api/rooms/:room/tracks", (req, res, p, search) => {
 
   let size = 0;
   let failed = false;
+  let finished = false;
+  let shouldDelete = false;
   const started = Date.now();
-  // 断开时记一笔：玩家反馈「偶尔网络错误」，服务端得有痕迹才知道断在哪个环节
   req.on("aborted", () => {
     if (failed) return;
+    shouldDelete = true;
+    out.destroy();
     log(
       `  [上传中断] ${rawName} 已收 ${(size / 1024 / 1024).toFixed(1)}MB，` +
         `用时 ${((Date.now() - started) / 1000).toFixed(0)}s`
     );
   });
-  const fail = (code, msg) => {
+  req.on("close", () => {
+    if (!req.complete && !finished && !failed) {
+      shouldDelete = true;
+      out.destroy();
+    }
+  });
+  out.on("close", () => {
+    if (shouldDelete) fs.unlink(dest, () => {});
+  });
+  const fail = (code, msg, err = null) => {
     if (failed) return;
     failed = true;
+    shouldDelete = true;
+    try {
+      req.unpipe(out);
+    } catch {}
+    try {
+      req.resume();
+    } catch {}
     out.destroy();
-    fs.unlink(dest, () => {});
+    if (code >= 500 || code === 413) {
+      recordError({
+        category: "上传音频",
+        source: "server/index.js",
+        message: msg,
+        error: err,
+        status: code,
+        route: `POST /api/rooms/${p.room}/tracks`,
+        context: { rawName, size, maxUpload: MAX_UPLOAD },
+      });
+    }
     json(req, res, code, { error: msg });
   };
 
@@ -768,12 +830,13 @@ route("POST", "/api/rooms/:room/tracks", (req, res, p, search) => {
     size += c.length;
     if (size > MAX_UPLOAD) fail(413, `文件超过 ${Math.round(MAX_UPLOAD / 1024 / 1024)}MB`);
   });
-  out.on("error", () => fail(500, "写入磁盘失败"));
+  out.on("error", (err) => fail(500, "写入磁盘失败", err));
   req.pipe(out);
 
   out.on("finish", () => {
     if (failed) return;
     if (!size) return fail(400, "空文件");
+    finished = true;
     const track = store.addTrack(p.room, {
       id,
       kind: "upload",
@@ -823,7 +886,17 @@ route("POST", "/api/rooms/:room/tracks/bilibili", async (req, res, p, search) =>
     publish(p.room);
     json(req, res, 200, { ok: true, track });
   } catch (err) {
-    json(req, res, err.statusCode || 502, { error: err.message || "解析失败" });
+    const status = err.statusCode || 502;
+    recordError({
+      category: "B站解析",
+      source: "server/bilibili.js",
+      message: err.message || "解析失败",
+      error: err,
+      status,
+      route: `POST /api/rooms/${p.room}/tracks/bilibili`,
+      context: { url, bodyPreview: err.bodyPreview },
+    });
+    json(req, res, status, { error: err.message || "解析失败" });
   }
 });
 
@@ -1252,6 +1325,15 @@ async function proxyRemote(req, res, roomId, track, retried = false) {
       Object.assign(track, await refreshBilibili(track));
       store.save(roomId);
     } catch (err) {
+      recordError({
+        category: "B站代理",
+        source: "server/index.js",
+        message: `B 站音轨刷新失败：${err.message}`,
+        error: err,
+        status: 502,
+        route: `GET /audio/${roomId}/${track.id}`,
+        context: { bvid: track.bvid, cid: track.cid, hasOldSrc: Boolean(track.srcUrl) },
+      });
       if (!track.srcUrl) return json(req, res, 502, { error: `B 站音轨失效：${err.message}` });
     }
   }
@@ -1265,6 +1347,15 @@ async function proxyRemote(req, res, roomId, track, retried = false) {
   try {
     upstream = await fetch(track.srcUrl, { headers, redirect: "follow" });
   } catch (err) {
+    recordError({
+      category: "音频代理",
+      source: "server/index.js",
+      message: `上游音频不可用：${err.message}`,
+      error: err,
+      status: 502,
+      route: `GET /audio/${roomId}/${track.id}`,
+      context: { kind: track.kind, bvid: track.bvid },
+    });
     return json(req, res, 502, { error: `上游音频不可用：${err.message}` });
   }
 
@@ -1273,9 +1364,29 @@ async function proxyRemote(req, res, roomId, track, retried = false) {
       Object.assign(track, await refreshBilibili(track));
       store.save(roomId);
       return proxyRemote(req, res, roomId, track, true);
-    } catch {}
+    } catch (err) {
+      recordError({
+        category: "B站代理",
+        source: "server/index.js",
+        message: `B 站音轨 403/470 重试刷新失败：${err.message}`,
+        error: err,
+        status: upstream.status,
+        route: `GET /audio/${roomId}/${track.id}`,
+        context: { bvid: track.bvid, cid: track.cid },
+      });
+    }
   }
-  if (upstream.status >= 400) return json(req, res, upstream.status, { error: `音频源返回 ${upstream.status}` });
+  if (upstream.status >= 400) {
+    recordError({
+      category: "音频代理",
+      source: "server/index.js",
+      message: `音频源返回 ${upstream.status}`,
+      status: upstream.status,
+      route: `GET /audio/${roomId}/${track.id}`,
+      context: { kind: track.kind, bvid: track.bvid, retried },
+    });
+    return json(req, res, upstream.status, { error: `音频源返回 ${upstream.status}` });
+  }
 
   const upMs = Date.now() - tUp;
   if (upMs > 700) log(`  [音频] ${track.kind} 上游响应 ${upMs}ms（${track.title || ""}）`);
@@ -1326,8 +1437,18 @@ const server = http.createServer(async (req, res) => {
     if ((req.method === "GET" || req.method === "HEAD") && serveStatic(req, res, pathname === "/" ? "/index.html" : pathname)) return;
     json(req, res, 404, { error: "Not found" });
   } catch (err) {
-    logError("[server]", err);
-    json(req, res, err.statusCode || 500, { error: err.message || "服务器错误" });
+    const status = err.statusCode || 500;
+    console.error("[server]", err);
+    logQuiet(`[错误] ${req.method} ${pathname} -> ${status}: ${err.message || err}`);
+    recordError({
+      category: "接口异常",
+      source: "server/index.js",
+      message: err.message || "服务器错误",
+      error: err,
+      status,
+      route: `${req.method} ${pathname}`,
+    });
+    json(req, res, status, { error: err.message || "服务器错误" });
   }
 });
 
@@ -1397,9 +1518,11 @@ server.on("error", (err) => {
   if (err && err.code === "EADDRINUSE") {
     logError(`端口 ${PORT} 已被占用：可能是上一次的窗口还开着，或别的程序占用了它。`);
     log("  换个端口再试：在命令行里运行  点这个启动程序.bat --port 9000");
+    log(`  已生成详尽错误日志：${getErrorLogPath()}（可直接发给豆包等 AI 排查修复）`);
     process.exit(2);
   }
-  logError(`服务启动失败：${err && err.message ? err.message : err}`);
+  logError(`服务启动失败：${err && err.message ? err.message : err}`, err);
+  log(`  已生成详尽错误日志：${getErrorLogPath()}（可直接发给豆包等 AI 排查修复）`);
   process.exit(1);
 });
 

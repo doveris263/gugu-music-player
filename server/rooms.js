@@ -171,6 +171,7 @@ export class Store {
     };
     if (item.folder && !room.folders.includes(item.folder)) item.folder = "";
     room.playlist.push(item);
+    room.playback.seq += 1;
     this.save(roomId);
     return item;
   }
@@ -203,8 +204,8 @@ export class Store {
       room.playback.position = 0;
       room.playback.anchor = Date.now();
       room.playback.playing = Boolean(next) && room.playback.playing;
-      room.playback.seq += 1;
     }
+    room.playback.seq += 1;
     this.save(roomId);
     return true;
   }

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { initLog, recordError, getErrorLogPath } from "../server/log.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN_DIR = path.join(ROOT, ".bin");
@@ -20,6 +21,15 @@ const arg = (name, fallback) => {
 const PREFERRED_PORT = Number(arg("port", process.env.PORT || 8787));
 let PORT = PREFERRED_PORT;
 const WANT_TUNNEL = !argv.includes("--no-tunnel");
+const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.2";
+  } catch {
+    return "1.2.2";
+  }
+})();
+initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });
 
 const c = {
   dim: "\x1b[2m",
@@ -95,7 +105,10 @@ say(c.dim + `  Node ${process.version} · ${os.platform()} ${os.arch()}` + c.res
 
 for (const needed of ["server/index.js", "public/manifest.json"]) {
   if (!fs.existsSync(path.join(ROOT, needed))) {
-    say(c.red + `\n  缺少文件：${needed}\n  请在完整的项目目录里运行这个脚本。\n` + c.reset);
+    const msg = `缺少文件：${needed}`;
+    recordError({ category: "启动环境", source: "scripts/setup.mjs", message: msg, context: { needed } });
+    say(c.red + `\n  ${msg}\n  请在完整的项目目录里运行这个脚本。\n` + c.reset);
+    say(c.dim + `  已生成详尽错误日志：${getErrorLogPath()}（可直接发给豆包等 AI 排查修复）\n` + c.reset);
     process.exit(1);
   }
 }
@@ -118,7 +131,9 @@ function shutdown(code = 0) {
 process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
 process.on("uncaughtException", (err) => {
+  const p = recordError({ category: "启动脚本异常", source: "scripts/setup.mjs", message: err?.message || String(err), error: err });
   say(c.red + `\n  出错了：${err && err.message ? err.message : err}\n` + c.reset);
+  if (p) say(c.dim + `  已生成详尽错误日志：${p}（可直接发给豆包等 AI 排查修复）\n` + c.reset);
   shutdown(1);
 });
 
@@ -187,15 +202,24 @@ function lastKnownUrl() {
       process.exit(0);
     } else {
       say("");
+      const p = recordError({
+        category: "端口占用",
+        source: "scripts/setup.mjs",
+        message: `端口被占用，且 ${PREFERRED_PORT} 起的 20 个端口都不可用`,
+        context: { preferredPort: PREFERRED_PORT },
+      });
       say(`  ${c.red}端口被占用，且 ${PREFERRED_PORT} 起的 20 个端口都不可用。${c.reset}`);
       say(`  ${c.dim}关掉别的程序后重试，或手动指定：点这个启动程序.bat --port 9000${c.reset}`);
+      if (p) say(`  ${c.dim}已生成详尽错误日志：${p}（可直接发给豆包等 AI 排查修复）${c.reset}`);
       say("");
       process.exit(1);
     }
   }
 }
 
-const server = spawn(process.execPath, [path.join(ROOT, "server/index.js"), "--port", String(PORT)], {
+const serverArgs = [path.join(ROOT, "server/index.js"), "--port", String(PORT)];
+if (process.env.DATA_DIR || argv.includes("--data")) serverArgs.push("--data", DATA_DIR);
+const server = spawn(process.execPath, serverArgs, {
   cwd: ROOT,
   stdio: ["ignore", "inherit", "inherit"],
 });
@@ -207,8 +231,16 @@ server.on("exit", (code) => {
     if (code === 2) {
       say(c.dim + `  也可以先关掉占用 ${PORT} 的那个窗口（比如之前开着的本插件终端）。\n` + c.reset);
     } else {
+      const p = recordError({
+        category: "启动失败",
+        source: "scripts/setup.mjs",
+        message: `服务端提前退出（退出码 ${code}）`,
+        code: String(code),
+        context: { port: PORT },
+      });
       say(c.red + `\n  服务启动失败（退出码 ${code}）。\n` + c.reset);
-      say(c.dim + `  换个端口再试：点这个启动程序.bat --port 9000\n` + c.reset);
+      say(c.dim + `  换个端口再试：点这个启动程序.bat --port 9000` + c.reset);
+      if (p) say(c.dim + `  已生成详尽错误日志：${p}（可直接发给豆包等 AI 排查修复）\n` + c.reset);
     }
     shutdown(1);
     return;
@@ -241,6 +273,15 @@ async function waitHealth(timeoutMs = 15000) {
 }
 
 if (!(await waitHealth())) {
+  if (server.exitCode === null) {
+    const p = recordError({
+      category: "启动超时",
+      source: "scripts/setup.mjs",
+      message: `服务在 15 秒内未响应 /api/health（端口 ${PORT}）`,
+      context: { port: PORT },
+    });
+    if (p) say(c.dim + `  已生成详尽错误日志：${p}（可直接发给豆包等 AI 排查修复）` + c.reset);
+  }
   say(c.red + "\n  服务没有响应，请检查上面的报错。\n" + c.reset);
   shutdown(1);
 }
@@ -284,11 +325,19 @@ async function ensureCloudflared() {
     }
     return true;
   } catch (err) {
+    const p = recordError({
+      category: "公网隧道",
+      source: "scripts/setup.mjs",
+      message: `cloudflared 自动下载失败：${err.message}`,
+      error: err,
+      context: { target: cfDownloaded },
+    });
     say(c.yellow + `  自动下载失败（${err.message}）。` + c.reset);
     say(c.dim + `  国内网络常常连不上 GitHub，可以手动下载后放到这个位置：` + c.reset);
     say(c.dim + `    ${asset.url}` + c.reset);
     say(c.dim + `    ${cfDownloaded}` + c.reset);
     say(c.yellow + `  本次先以「本机模式」运行——只有这台电脑能访问。` + c.reset);
+    if (p) say(c.dim + `  错误详情已写入：${p}（可直接发给豆包等 AI 排查）` + c.reset);
     return false;
   }
 }
@@ -448,6 +497,13 @@ if (hasPublic) {
   say(`  ${c.bold}怎么办${c.reset}`);
   for (const s of steps) say(`  ${c.dim}${s}${c.reset}`);
   say("");
+  const errPath = recordError({
+    category: "公网隧道",
+    source: "scripts/setup.mjs",
+    message: `公网隧道未连接：${why}`,
+    context: { port: PORT, tunnelErr },
+  });
+  if (errPath) say(`  ${c.dim}已生成详尽错误日志：${errPath}（可直接发给豆包等 AI 排查修复）${c.reset}`);
   say(`  ${c.dim}下面这个只能这台电脑打开，不要拿它装到房间里：${localUrl}${c.reset}`);
   say("");
 } else {

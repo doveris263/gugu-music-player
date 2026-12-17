@@ -23,13 +23,38 @@ const TAB = [
 
 let wbi = { key: "", at: 0 };
 const md5 = (s) => createHash("md5").update(s).digest("hex");
+const FETCH_TIMEOUT_MS = 15000;
+
+async function fetchJson(url, opts = {}, label = "B 站接口") {
+  let res;
+  try {
+    res = await fetch(url, { ...opts, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  } catch (err) {
+    throw Object.assign(new Error(`${label}请求失败：${err?.message || err}`), { statusCode: 502 });
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    throw Object.assign(new Error(`${label}返回 HTTP ${res.status}（可能触发风控或接口异常）`), {
+      statusCode: 502,
+      bodyPreview: raw.slice(0, 200),
+    });
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error(`${label}返回了非 JSON 内容（可能触发风控验证）`), {
+      statusCode: 502,
+      bodyPreview: raw.slice(0, 200),
+    });
+  }
+}
 
 async function mixinKey() {
   if (wbi.key && Date.now() - wbi.at < 20 * 60 * 1000) return wbi.key;
-  const data = await (await fetch("https://api.bilibili.com/x/web-interface/nav", { headers: BILI_HEADERS })).json();
+  const data = await fetchJson("https://api.bilibili.com/x/web-interface/nav", { headers: BILI_HEADERS }, "B 站 WBI 接口");
   const base = (u) => (String(u || "").split("/").pop() || "").split(".")[0];
   const raw = base(data?.data?.wbi_img?.img_url) + base(data?.data?.wbi_img?.sub_url);
-  if (raw.length < 64) throw new Error("拿不到 B 站 WBI 密钥");
+  if (raw.length < 64) throw Object.assign(new Error("拿不到 B 站 WBI 密钥"), { statusCode: 502 });
   const key = TAB.map((n) => raw[n]).join("").slice(0, 32);
   wbi = { key, at: Date.now() };
   return key;
@@ -57,7 +82,7 @@ export function parseInput(input) {
   } catch {
     return null;
   }
-  if (!/bilibili\.com$|b23\.tv$/i.test(url.hostname)) return null;
+  if (!/(^|\.)(bilibili\.com|b23\.tv)$/i.test(url.hostname)) return null;
   const page = Math.max(1, parseInt(url.searchParams.get("p") || "1", 10) || 1);
   m = /\/video\/(BV[0-9A-Za-z]{10})/i.exec(url.pathname);
   if (m) return { bvid: m[1], page };
@@ -71,7 +96,11 @@ export function parseInput(input) {
 async function audioUrlOf({ bvid, cid }) {
   const key = await mixinKey();
   const query = sign({ bvid, cid, fnval: 16, fnver: 0, fourk: 1, platform: "pc", otype: "json", qn: 0 }, key);
-  const data = await (await fetch(`https://api.bilibili.com/x/player/wbi/playurl?${query}`, { headers: BILI_HEADERS })).json();
+  const data = await fetchJson(
+    `https://api.bilibili.com/x/player/wbi/playurl?${query}`,
+    { headers: BILI_HEADERS },
+    "B 站 playurl 接口"
+  );
   if (data.code !== 0) throw Object.assign(new Error(`B 站接口：${data.message || data.code}`), { statusCode: 502 });
 
   const audios = (data.data?.dash?.audio || []).filter((a) => a.baseUrl);
@@ -98,17 +127,26 @@ export async function resolveBilibili(input, opts = {}) {
   let info = parseInput(input);
   if (!info) throw Object.assign(new Error("不是有效的 B 站视频链接"), { statusCode: 400 });
   if (info.short) {
-    const res = await fetch(`https://b23.tv/${info.short}`, { headers: BILI_HEADERS, redirect: "manual" });
+    let res;
+    try {
+      res = await fetch(`https://b23.tv/${info.short}`, {
+        headers: BILI_HEADERS,
+        redirect: "manual",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw Object.assign(new Error(`短链接请求失败：${err?.message || err}`), { statusCode: 502 });
+    }
     const parsed = parseInput(res.headers.get("location") || "");
     if (!parsed) throw Object.assign(new Error("短链接解析失败"), { statusCode: 400 });
     info = parsed;
   }
 
-  const view = await (
-    await fetch(`https://api.bilibili.com/x/web-interface/view?${info.bvid ? `bvid=${info.bvid}` : `aid=${info.aid}`}`, {
-      headers: BILI_HEADERS,
-    })
-  ).json();
+  const view = await fetchJson(
+    `https://api.bilibili.com/x/web-interface/view?${info.bvid ? `bvid=${info.bvid}` : `aid=${info.aid}`}`,
+    { headers: BILI_HEADERS },
+    "B 站视频信息接口"
+  );
   if (view.code !== 0 || !view.data) throw Object.assign(new Error(`B 站接口：${view.message || view.code}`), { statusCode: 502 });
 
   const v = view.data;

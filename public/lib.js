@@ -401,6 +401,30 @@ export function report(kind, detail) {
   } catch {}
 }
 
+/** 捕获未处理的 JS 异常和 Promise 拒绝，上报到服务端生成 错误日志.md。 */
+export function installGlobalErrorHooks(source = "popover") {
+  if (typeof window === "undefined" || window.__bardErrorHooksInstalled) return;
+  window.__bardErrorHooksInstalled = true;
+  window.addEventListener("error", (ev) => {
+    report("js-error", {
+      source,
+      message: ev?.message || "脚本异常",
+      filename: ev?.filename || "",
+      lineno: ev?.lineno || 0,
+      colno: ev?.colno || 0,
+      stack: ev?.error?.stack || "",
+    });
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const r = ev?.reason;
+    report("unhandledrejection", {
+      source,
+      message: r?.message || String(r || "未处理的 Promise 拒绝"),
+      stack: r?.stack || "",
+    });
+  });
+}
+
 // ---------- 浮窗 ↔ 引擎 总线 ----------
 // BroadcastChannel 同源广播，同浏览器多标签页会互相干扰，用 sessionStorage 做标签页隔离。
 const CHANNEL = "bard-bus";
@@ -458,6 +482,12 @@ let sdkPromise = null;
  * 那条消息会丢 —— 表现就是 isReady 永远 false、getRole() 一直报 not ready。
  */
 function replayParentMessages() {
+  if (typeof window.__bardMsgHandler === "function") {
+    try {
+      window.removeEventListener("message", window.__bardMsgHandler);
+    } catch {}
+    window.__bardMsgHandler = null;
+  }
   const buf = window.__bardMessages;
   if (!Array.isArray(buf) || !buf.length) return;
   window.__bardMessages = [];
