@@ -500,6 +500,7 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
     detectTunAdapters,
     envWithoutProxy,
     probePublic,
+    probeBrowserInterstitial,
     establishTunnel,
     buildTunnelFailureAdvice,
   } = await import("../scripts/tunnel.mjs");
@@ -726,6 +727,60 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
     assert.equal(res3.provider, "pinggy");
     assert.equal(res3.fallbackUsed, true);
     assert.deepEqual(calls3, ["cloudflare", "localhost.run", "serveo:22", "serveo:443", "pinggy:443"]);
+  });
+
+  const navServer = http.createServer((req, res) => {
+    const mode = req.headers["sec-fetch-mode"];
+    if (req.url === "/warn/manifest.json" && mode === "navigate") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end("<!doctype html><html><title>Serveo - Warning</title><body>Continue to Site</body></html>");
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ manifest_version: 1, name: "咕咕点歌台" }));
+  });
+  await new Promise((r) => navServer.listen(0, "127.0.0.1", r));
+  const navPort = navServer.address().port;
+  const navWarn = await probeBrowserInterstitial(`http://127.0.0.1:${navPort}/warn`, { timeoutMs: 2000 });
+  const navClean = await probeBrowserInterstitial(`http://127.0.0.1:${navPort}`, { timeoutMs: 2000 });
+  await new Promise((r) => navServer.close(r));
+  check("probeBrowserInterstitial 能检出浏览器导航拦截页并放行正常 JSON", () => {
+    assert.equal(navWarn.interstitial, true);
+    assert.equal(navClean.interstitial, false);
+  });
+
+  let killedSlow = false;
+  const res4 = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    detectProxy: () => ({ envVars: [], systemProxyEnabled: false, systemProxyServer: "", tunAdapters: [], hasAnyProxy: false }),
+    runners: {
+      cloudflare: async () => ({ url: "", err: "status 429", child: null }),
+      "localhost.run": async () => ({ url: "https://slow123.lhr.life", err: "", child: { kill() { killedSlow = true; } } }),
+      serveo: async () => ({ url: "https://warn123.serveousercontent.com", err: "", child: { kill() {} } }),
+      pinggy: async () => ({ url: "", err: "permission denied", child: null }),
+    },
+    probe: async () => true,
+    checkInterstitial: async (u) => ({ interstitial: u.includes("serveo"), reason: "Serveo 警告页" }),
+    checkSpeed: async (u) => ({ ok: !u.includes("lhr.life"), kbps: u.includes("lhr.life") ? 2 : 500 }),
+  });
+  check("备用通道遇限速与拦截页时优先降级保留高速通道并标记 interstitial", () => {
+    assert.equal(res4.provider, "serveo");
+    assert.equal(res4.interstitial, true);
+    assert.equal(killedSlow, true);
+  });
+
+  check("无代理环境 429 时不误导提示关代理", () => {
+    const noProxyAdvice = buildTunnelFailureAdvice({
+      attempts: [{ provider: "cloudflare", mode: "default", ok: false, kind: "rate_limited" }],
+      proxyInfo: { envVars: [], systemProxyEnabled: false, systemProxyServer: "", tunAdapters: [], hasAnyProxy: false },
+    });
+    assert.ok(noProxyAdvice.why.includes("本机未检测到代理"), `实际：${noProxyAdvice.why}`);
+    assert.ok(noProxyAdvice.steps[0].includes("运营商共享公网 IP"), `实际：${noProxyAdvice.steps[0]}`);
   });
 }
 

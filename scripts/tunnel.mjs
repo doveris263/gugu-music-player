@@ -10,6 +10,8 @@
 //      备用通道支持 443 端口（serveo -p 443 / pinggy -p 443），可穿破封锁出站 SSH 22 端口的校园网/企业网。
 //   4. probePublic() 必须校验 /api/health 返回合法 JSON 且 ok === true，避免把拦截页/错误页当成可用地址。
 import { spawn, spawnSync } from "node:child_process";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 
 const PROXY_ENV_KEYS = [
@@ -162,6 +164,110 @@ export async function probePublic(base, { timeoutMs = 35000, intervalMs = 1500, 
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   return false;
+}
+
+/** 模拟浏览器 iframe 导航请求 /manifest.json，识别 Serveo/Pinggy 等中转警告页。
+ *  注意：Node 内置 fetch (undici) 会按 Fetch 规范忽略 Sec-Fetch-* 禁设头，
+ *  这里用原生 http/https 发送真实 Sec-Fetch-Mode: navigate，确保能稳定复现 Serveo 警告页。 */
+export async function probeBrowserInterstitial(base, { timeoutMs = 8000, fetchImpl = null } = {}) {
+  const cleanBase = String(base || "").replace(/\/+$/, "");
+  if (!cleanBase) return { interstitial: false, reason: "" };
+  const targetUrl = `${cleanBase}/manifest.json`;
+  const headers = {
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Dest": "iframe",
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+  };
+
+  const inspect = (ct, body) => {
+    if (
+      String(ct || "").toLowerCase().includes("text/html") ||
+      /<!doctype\s+html|<html[\s>]|serveo\s*-\s*warning|continue to site|pinggy/i.test(String(body || "").slice(0, 1024))
+    ) {
+      return { interstitial: true, reason: "命中浏览器中转警告页（需点击 Continue to Site）" };
+    }
+    return { interstitial: false, reason: "" };
+  };
+
+  if (fetchImpl) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const res = await fetchImpl(targetUrl, { signal: ctl.signal, headers });
+      const body = await res.text().catch(() => "");
+      return inspect(res.headers?.get?.("content-type"), body);
+    } catch {
+      return { interstitial: false, reason: "" };
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      return resolve({ interstitial: false, reason: "" });
+    }
+    const mod = parsed.protocol === "https:" ? https : http;
+    let settled = false;
+    const done = (out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(out);
+    };
+    const req = mod.request(parsed, { method: "GET", headers }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        if (total < 4096) {
+          chunks.push(c);
+          total += c.length;
+        }
+      });
+      res.on("end", () => {
+        done(inspect(res.headers["content-type"], Buffer.concat(chunks).toString("utf8")));
+      });
+      res.on("error", () => done({ interstitial: false, reason: "" }));
+    });
+    const timer = setTimeout(() => {
+      req.destroy();
+      done({ interstitial: false, reason: "" });
+    }, timeoutMs);
+    req.on("error", () => done({ interstitial: false, reason: "" }));
+    req.end();
+  });
+}
+
+/** 轻量测速（下载 /app.js）：识别 localhost.run 免费档被限速到 ~2 KB/s 的僵尸通道。 */
+export async function probeThroughput(base, { timeoutMs = 8000, minBytesPerSec = 15 * 1024, fetchImpl = fetch } = {}) {
+  const cleanBase = String(base || "").replace(/\/+$/, "");
+  if (!cleanBase) return { ok: true, kbps: 0 };
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  const t0 = Date.now();
+  try {
+    const res = await fetchImpl(`${cleanBase}/app.js`, { signal: ctl.signal });
+    if (!res.ok) return { ok: true, kbps: 0 };
+    const buf = await res.arrayBuffer();
+    const elapsedSec = Math.max((Date.now() - t0) / 1000, 0.05);
+    const bps = buf.byteLength / elapsedSec;
+    const kbps = Math.max(1, Math.round(bps / 1024));
+    // 只有样本足够大（>= 10KB）才做限速判定，避免测试桩小文件误判
+    if (buf.byteLength >= 10 * 1024 && bps < minBytesPerSec) {
+      return { ok: false, kbps };
+    }
+    return { ok: true, kbps };
+  } catch {
+    // 8 秒内连 77KB 的 app.js 都下不完，说明速率 < 10 KB/s，严重限速
+    return { ok: false, kbps: Math.max(1, Math.round(77 / (timeoutMs / 1000))) };
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 function killChildSafe(child) {
@@ -353,13 +459,32 @@ export async function establishTunnel({
   // 以下为测试注入缝
   detectProxy = detectProxyEnv,
   probe = probePublic,
+  checkInterstitial = null,
+  checkSpeed = null,
   checkSsh = hasSshClient,
   runners = null,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   spawnImpl = spawn,
 } = {}) {
+  const interstitialProbe = checkInterstitial || (runners ? async () => ({ interstitial: false, reason: "" }) : probeBrowserInterstitial);
+  const speedProbe = checkSpeed || (runners ? async () => ({ ok: true, kbps: 0 }) : probeThroughput);
   const proxyInfo = detectProxy(env, platform);
   const attempts = [];
+  // 降级候选池：如果备用通道命中拦截页或严重限速，先留着继续找无拦截/高速通道；若后面全灭再启用它
+  let degradedCandidate = null;
+  const keepDegraded = (cand) => {
+    // 优先保留「有拦截页但速度快」的通道，其次才是「严重限速」通道
+    if (!degradedCandidate) {
+      degradedCandidate = cand;
+      return;
+    }
+    if (degradedCandidate.slowKbps && !cand.slowKbps) {
+      killChildSafe(degradedCandidate.child);
+      degradedCandidate = cand;
+      return;
+    }
+    killChildSafe(cand.child);
+  };
 
   // 1. 用户显式提供了固定公网地址（例如自建反代 / frp / Tailscale Funnel / 已配好的 Named Tunnel）
   if (publicUrl && !tunnelToken) {
@@ -483,15 +608,58 @@ export async function establishTunnel({
               ? ["pinggy"]
               : ["cloudflare", "localhost.run", "serveo", "pinggy"];
 
-  const verifyAndAccept = async (name, res, fallbackUsed) => {
+  const verifyAndAccept = async (name, res, fallbackUsed, hasMoreProviders = false) => {
     onStatus(`正在确认公网地址可用（${name}）…`);
     const ready = await probe(res.url, { timeoutMs: probeTimeoutMs });
     if (ready) {
+      let interstitial = false;
+      let slowKbps = 0;
+      if (name !== "cloudflare") {
+        const nav = await interstitialProbe(res.url);
+        if (nav?.interstitial) {
+          interstitial = true;
+          attempts.push({ provider: name, mode: "nav-check", ok: false, url: res.url, err: nav.reason || "命中浏览器拦截页", kind: "interstitial" });
+        } else if (name === "localhost.run") {
+          const sp = await speedProbe(res.url);
+          if (sp && sp.ok === false) {
+            slowKbps = sp.kbps || 2;
+            attempts.push({ provider: name, mode: "speed-check", ok: false, url: res.url, err: `免费档严重限速（约 ${slowKbps} KB/s）`, kind: "slow" });
+          }
+        }
+      }
+
+      if ((interstitial || slowKbps > 0) && hasMoreProviders) {
+        onStatus(
+          interstitial
+            ? `备用通道 ${name} 含浏览器拦截页，继续尝试寻找直通通道…`
+            : `备用通道 ${name} 速率过慢（约 ${slowKbps} KB/s），继续尝试下一通道…`
+        );
+        keepDegraded({
+          url: res.url,
+          provider: name,
+          fallbackUsed,
+          notReady: false,
+          interstitial,
+          slowKbps,
+          err: "",
+          child: res.child || null,
+          attempts,
+          proxyInfo,
+        });
+        return null;
+      }
+
+      if (degradedCandidate && degradedCandidate.child !== res.child) {
+        killChildSafe(degradedCandidate.child);
+        degradedCandidate = null;
+      }
       return {
         url: res.url,
         provider: name,
         fallbackUsed,
         notReady: false,
+        interstitial,
+        slowKbps,
         err: "",
         child: res.child || null,
         attempts,
@@ -501,11 +669,17 @@ export async function establishTunnel({
     // 对于 Cloudflare，DNS 传播偶尔超过探活窗口，但地址仍可能在几秒后生效；
     // 对于备用 SSH 隧道，如果探活不通过，说明可能被拦截/不通，应释放并继续尝试下一条。
     if (name === "cloudflare") {
+      if (degradedCandidate) {
+        killChildSafe(degradedCandidate.child);
+        degradedCandidate = null;
+      }
       return {
         url: res.url,
         provider: name,
         fallbackUsed,
         notReady: true,
+        interstitial: false,
+        slowKbps: 0,
         err: "",
         child: res.child || null,
         attempts,
@@ -578,12 +752,13 @@ export async function establishTunnel({
 
     // 备用通道（localhost.run / serveo[22→443] / pinggy[443]）
     if (typeof prov[name] !== "function") continue;
+    const hasMore = idx + 1 < order.length;
     const label = name === "pinggy" ? "pinggy (443)" : name;
     onStatus(`正在尝试备用公网通道（${label}）…`);
     const res = await prov[name]({ env, sshPort: name === "pinggy" ? 443 : 22 });
     if (res.url) {
       attempts.push({ provider: name, mode: name === "pinggy" ? "ssh-443" : "ssh", ok: true, url: res.url });
-      const accepted = await verifyAndAccept(name, res, isFallback);
+      const accepted = await verifyAndAccept(name, res, isFallback, hasMore);
       if (accepted) return accepted;
     } else {
       const errKind = classifyTunnelError(res.err);
@@ -594,13 +769,18 @@ export async function establishTunnel({
         const res443 = await prov.serveo({ env, sshPort: 443 });
         if (res443.url) {
           attempts.push({ provider: "serveo", mode: "ssh-443", ok: true, url: res443.url });
-          const accepted443 = await verifyAndAccept("serveo", res443, isFallback);
+          const accepted443 = await verifyAndAccept("serveo", res443, isFallback, hasMore);
           if (accepted443) return accepted443;
         } else {
           attempts.push({ provider: "serveo", mode: "ssh-443", ok: false, err: res443.err, kind: classifyTunnelError(res443.err) });
         }
       }
     }
+  }
+
+  // 所有无拦截高速通道均未成功，但之前保留了一个降级可用通道（如带 Continue to Site 的 serveo），启用它避免彻底不可用
+  if (degradedCandidate) {
+    return { ...degradedCandidate, attempts, proxyInfo };
   }
 
   const lastErr =
@@ -632,7 +812,7 @@ export function buildTunnelFailureAdvice({ attempts = [], proxyInfo = {} } = {})
   if (cf429) {
     const why = hasProxy
       ? `Cloudflare 拒绝建隧道（429 限流），且检测到本机开启了代理/虚拟网卡（${proxyDetail.join("、")}），同时所有备用通道（含 443 端口）未连上`
-      : "Cloudflare 对当前出口 IP 触发了 429 限流（常见于代理/VPN/TUN 共享节点或运营商共享公网 IP），且所有备用通道（含 443 端口）未连上";
+      : "Cloudflare 对当前运营商出口 IP 触发了 429 限流（本机未检测到代理/VPN），且所有备用通道（含 443 端口）未连上";
     const steps = tunList.length
       ? [
           `1. 检测到本机存在虚拟网卡/TUN（${tunList.join("、")}），它会在系统底层劫持全部流量导致换手机热点出口 IP 依然不变——请先关闭代理软件的「TUN 模式」或彻底退出 VPN/加速器，再重新双击启动`,
@@ -646,9 +826,9 @@ export function buildTunnelFailureAdvice({ attempts = [], proxyInfo = {} } = {})
             "3. 若当前网络仍受限，可让同团网络正常的任意队友双击运行「点这个启动程序」（GM 照常控制点歌），或使用免费的 Cloudflare 固定隧道 --tunnel-token <令牌> --public-url https://你的域名",
           ]
         : [
-            "1. 检查电脑是否开着 VPN、梯子（尤其是 Clash/v2rayN 的 TUN 模式）或游戏加速器——这类工具会劫持全部流量，导致换手机热点后出口 IP 仍未改变，先彻底退出它们再重试",
-            "2. 若确认完全没开代理，说明当前宽带或手机热点的运营商共享出口被 Cloudflare 限流，且本机网络拦了备用通道：可开关手机飞行模式刷新 IP，或让同团网络正常的队友代开黑框（GM 照常控制点歌）",
-            "3. 长期根治：使用自带公网地址（--public-url https://你的域名）或免费的 Cloudflare 固定隧道（--tunnel-token）",
+            "1. 本机未检测到代理，说明当前宽带/热点的运营商共享公网 IP 触发了 Cloudflare 429 限流：请尝试切换手机热点（或开关手机飞行模式刷新 IP）后重试，或让同团网络正常的队友代开黑框（GM 照常控制点歌）",
+            "2. 如电脑装有卡巴斯基等杀毒软件拦截了备用 SSH 通道，可暂时放行系统 ssh.exe 或改用不需要 SSH 的固定通道",
+            "3. 长期根治（无 429、不弹杀软、无拦截页）：使用免费的 Cloudflare 固定隧道（--tunnel-token）或自带公网地址（--public-url https://你的域名）",
           ];
     return { why, steps, limited: true };
   }

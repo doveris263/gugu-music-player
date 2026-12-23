@@ -33,9 +33,9 @@ const WANT_TUNNEL = !argv.includes("--no-tunnel") && TUNNEL_PROVIDER !== "none";
 const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.3";
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.4";
   } catch {
-    return "1.2.3";
+    return "1.2.4";
   }
 })();
 initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });
@@ -403,7 +403,14 @@ if (hasPublic) {
   say("");
   if (tunnelResult?.fallbackUsed) {
     say(`  ${c.yellow}${c.bold}已自动切换到备用公网通道（${tunnelResult.provider}）${c.reset}`);
-    say(`  ${c.dim}Cloudflare 临时隧道本次受限，已无缝启用备用通道，玩家可正常使用。${c.reset}`);
+    if (tunnelResult.interstitial) {
+      say(`  ${c.yellow}注意：该备用通道带浏览器警告页——首次在 OBR 里打开面板如看到英文「Continue to Site」，点一次即可正常显示。${c.reset}`);
+      say(`  ${c.dim}（若面板出现锁图标「发送了无效的响应」，多为卡巴斯基等杀软的「加密连接扫描」拦截了临时域名证书）${c.reset}`);
+    } else if (tunnelResult.slowKbps > 0) {
+      say(`  ${c.yellow}注意：该备用通道当前免费档限速（约 ${tunnelResult.slowKbps} KB/s），加载音乐可能较慢。${c.reset}`);
+    } else {
+      say(`  ${c.dim}Cloudflare 临时隧道本次受限，已无缝启用备用通道，玩家可正常使用。${c.reset}`);
+    }
     if (tunnelResult.proxyInfo?.tunAdapters?.length) {
       say(`  ${c.dim}提示：检测到本机虚拟网卡/TUN（${tunnelResult.proxyInfo.tunAdapters.join("、")}）；如需恢复 Cloudflare 通道，关闭 TUN/代理后重启即可。${c.reset}`);
     } else if (tunnelResult.proxyInfo?.hasAnyProxy) {
@@ -422,8 +429,8 @@ if (hasPublic) {
   // 三击即可整行选中，复制出来不会带上空格。
   say(`${c.cyan}${c.bold}${installUrl}${c.reset}`);
   say("");
-  say(`  ${c.bold}安装方法${c.reset}：左下角三个点 → Extension → 右上角加号 → 粘贴`);
-  say(`  ${c.dim}（地址已复制，直接粘贴即可；没复制成功就三击上面那行地址）${c.reset}`);
+  say(`  ${c.bold}安装方法${c.reset}：左下角三个点 → Extension → 右上角加号 → 粘贴（末尾必须保留 /manifest.json）`);
+  say(`  ${c.dim}（地址已复制，直接粘贴即可；没复制成功就三击上面那行地址，漏掉 /manifest.json 会报「无效的 JSON」）${c.reset}`);
   say("");
 } else if (tunnelResult?.namedOnly) {
   say("");
