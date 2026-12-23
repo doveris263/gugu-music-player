@@ -14,6 +14,8 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 
+export const DEFAULT_BROKER_URL = "https://tunnel-api.253668345.xyz";
+
 const PROXY_ENV_KEYS = [
   "HTTP_PROXY",
   "HTTPS_PROXY",
@@ -443,6 +445,66 @@ function defaultProviders({
  *   proxyInfo: ReturnType<typeof detectProxyEnv>
  * }>}
  */
+/** 向自有域名发号机释放租约（用户关窗或探活失败时调用，立即回收隧道槽位）。 */
+export async function releaseBrokerLease(lease, { fetchImpl = fetch, timeoutMs = 4000 } = {}) {
+  if (!lease || !lease.brokerUrl || !lease.tunnelId || !lease.releaseKey || !lease.hostname) return false;
+  const base = String(lease.brokerUrl).replace(/\/+$/, "");
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(
+      `${base}/v1/lease/${encodeURIComponent(lease.tunnelId)}?hostname=${encodeURIComponent(lease.hostname)}`,
+      {
+        method: "DELETE",
+        signal: ctl.signal,
+        headers: {
+          "X-Release-Key": lease.releaseKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ hostname: lease.hostname, releaseKey: lease.releaseKey }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** 向自有域名发号机申请一条专属 Named Tunnel 租约。 */
+export async function requestBrokerLease(brokerUrl, port, { fetchImpl = fetch, timeoutMs = 12000 } = {}) {
+  const base = String(brokerUrl || "").trim().replace(/\/+$/, "");
+  if (!base || !/^https?:\/\//i.test(base)) return { ok: false, err: "发号机地址无效" };
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${base}/v1/lease`, {
+      method: "POST",
+      signal: ctl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port: Number(port) || 8787 }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok || !data.url || !data.token) {
+      return { ok: false, err: data?.error || `HTTP ${res.status}`, status: res.status };
+    }
+    return {
+      ok: true,
+      url: String(data.url).replace(/\/+$/, ""),
+      hostname: String(data.hostname || ""),
+      tunnelId: String(data.tunnelId || ""),
+      token: String(data.token),
+      releaseKey: String(data.releaseKey || ""),
+      brokerUrl: base,
+    };
+  } catch (err) {
+    return { ok: false, err: stripAnsiLine(err?.message || err) || "发号机不可达" };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 export async function establishTunnel({
   port,
   rootDir = process.cwd(),
@@ -451,6 +513,7 @@ export async function establishTunnel({
   provider = "auto",
   publicUrl = "",
   tunnelToken = "",
+  brokerUrl = DEFAULT_BROKER_URL,
   timeoutMs = 35000,
   probeTimeoutMs = 35000,
   env = process.env,
@@ -463,6 +526,7 @@ export async function establishTunnel({
   checkSpeed = null,
   checkSsh = hasSshClient,
   runners = null,
+  fetchImpl = fetch,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   spawnImpl = spawn,
 } = {}) {
@@ -592,21 +656,27 @@ export async function establishTunnel({
   }
 
   // 3. 自动 / 指定免费公网隧道链路
+  const cleanBroker =
+    brokerUrl && !/^(none|off|false|0)$/i.test(String(brokerUrl).trim())
+      ? String(brokerUrl).trim().replace(/\/+$/, "")
+      : "";
   const sshAvailable = runners ? true : checkSsh(platform);
   const prov = runners || defaultProviders({ cfPath, port, rootDir, timeoutMs, platform, spawnImpl, sshAvailable });
   const wanted = String(provider || "auto").toLowerCase();
   const order =
     wanted === "auto"
-      ? ["cloudflare", "localhost.run", "serveo", "pinggy"]
-      : wanted === "cf" || wanted === "cloudflare"
-        ? ["cloudflare"]
-        : wanted === "localhost.run" || wanted === "lhr"
-          ? ["localhost.run"]
-          : wanted === "serveo"
-            ? ["serveo"]
-            : wanted === "pinggy"
-              ? ["pinggy"]
-              : ["cloudflare", "localhost.run", "serveo", "pinggy"];
+      ? [...(cleanBroker ? ["broker"] : []), "cloudflare", "localhost.run", "serveo", "pinggy"]
+      : wanted === "broker"
+        ? ["broker"]
+        : wanted === "cf" || wanted === "cloudflare"
+          ? ["cloudflare"]
+          : wanted === "localhost.run" || wanted === "lhr"
+            ? ["localhost.run"]
+            : wanted === "serveo"
+              ? ["serveo"]
+              : wanted === "pinggy"
+                ? ["pinggy"]
+                : [...(cleanBroker ? ["broker"] : []), "cloudflare", "localhost.run", "serveo", "pinggy"];
 
   const verifyAndAccept = async (name, res, fallbackUsed, hasMoreProviders = false) => {
     onStatus(`正在确认公网地址可用（${name}）…`);
@@ -693,7 +763,80 @@ export async function establishTunnel({
 
   for (let idx = 0; idx < order.length; idx++) {
     const name = order[idx];
-    const isFallback = idx > 0 || (wanted === "auto" && name !== "cloudflare");
+    const isFallback = idx > 0 || (wanted === "auto" && name !== "cloudflare" && name !== "broker");
+
+    if (name === "broker") {
+      if (!cleanBroker) continue;
+      if (!cfAvailable || (!cfPath && !runners)) {
+        attempts.push({ provider: "broker", mode: "lease", ok: false, err: "cloudflared 缺失", kind: "missing" });
+        continue;
+      }
+      onStatus("正在申请专属公网通道（免 429）…");
+      const lease = await requestBrokerLease(cleanBroker, port, { fetchImpl, timeoutMs: 12000 });
+      if (!lease.ok) {
+        const errKind = classifyTunnelError(lease.err);
+        attempts.push({ provider: "broker", mode: "lease", ok: false, err: lease.err, kind: errKind });
+        if (order.length > idx + 1) {
+          onStatus(`专属通道暂不可用（${lease.err}），自动切换其他通道…`);
+        }
+        continue;
+      }
+
+      let child = null;
+      try {
+        child = spawnImpl(
+          cfPath || "cloudflared",
+          ["tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", lease.token],
+          {
+            cwd: rootDir,
+            env,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          }
+        );
+      } catch (err) {
+        await releaseBrokerLease(lease, { fetchImpl });
+        attempts.push({ provider: "broker", mode: "spawn", ok: false, err: stripAnsiLine(err?.message || err), kind: "unknown" });
+        continue;
+      }
+
+      await sleep(1200);
+      if (child && child.exitCode !== null && child.exitCode !== undefined) {
+        killChildSafe(child);
+        await releaseBrokerLease(lease, { fetchImpl });
+        attempts.push({ provider: "broker", mode: "run", ok: false, err: `cloudflared 提前退出（退出码 ${child.exitCode}）`, kind: "network" });
+        continue;
+      }
+
+      onStatus(`正在确认专属公网地址可用：${lease.url} …`);
+      const ready = await probe(lease.url, { timeoutMs: Math.min(probeTimeoutMs, 25000) });
+      if (!ready) {
+        killChildSafe(child);
+        await releaseBrokerLease(lease, { fetchImpl });
+        attempts.push({ provider: "broker", mode: "probe", ok: false, url: lease.url, err: "专属通道公网探活未通过", kind: "network" });
+        continue;
+      }
+
+      attempts.push({ provider: "broker", mode: "lease", ok: true, url: lease.url });
+      return {
+        url: lease.url,
+        provider: "broker",
+        fallbackUsed: false,
+        notReady: false,
+        interstitial: false,
+        slowKbps: 0,
+        err: "",
+        child,
+        lease: {
+          brokerUrl: lease.brokerUrl,
+          tunnelId: lease.tunnelId,
+          hostname: lease.hostname,
+          releaseKey: lease.releaseKey,
+        },
+        attempts,
+        proxyInfo,
+      };
+    }
 
     if (name === "cloudflare") {
       if (!cfAvailable) {

@@ -1,0 +1,19 @@
+name = "gugu-tunnel-broker"
+main = "tunnel-broker.js"
+compatibility_date = "2026-12-01"
+
+# 绑定自定义域名作为发号机入口（与 gemini-bridge 使用的 bridge.253668345.xyz 完全隔离）
+routes = [
+  { pattern = "tunnel-api.253668345.xyz", custom_domain = true }
+]
+
+[vars]
+BASE_DOMAIN = "253668345.xyz"
+TUNNEL_PREFIX = "gugu-"
+MAX_TUNNELS = "850"
+MAX_PER_IP_PER_HOUR = "6"
+CLEANUP_MAX_AGE_HOURS = "2"
+
+# 每小时整点自动清理离线超过 2 小时的 gugu-* 隧道与孤儿 DNS 记录
+[triggers]
+crons = ["0 * * * *"]

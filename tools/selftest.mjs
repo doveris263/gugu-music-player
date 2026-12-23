@@ -504,6 +504,12 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
     establishTunnel,
     buildTunnelFailureAdvice,
   } = await import("../scripts/tunnel.mjs");
+  const {
+    isManagedTunnelName,
+    isManagedDnsName,
+    signReleaseKey,
+    verifyReleaseKey,
+  } = await import("../worker/tunnel-broker.js");
   const { sanitizeText } = await import("../server/log.js");
 
   check("429 限流文案能被准确分类", () => {
@@ -781,6 +787,99 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
     });
     assert.ok(noProxyAdvice.why.includes("本机未检测到代理"), `实际：${noProxyAdvice.why}`);
     assert.ok(noProxyAdvice.steps[0].includes("运营商共享公网 IP"), `实际：${noProxyAdvice.steps[0]}`);
+  });
+
+  // [11] 专属隧道发号机（Worker 隔离守卫 + 客户端租约与自动回退）
+  const sig = await signReleaseKey("test-secret", "11111111-2222-3333-4444-555555555555", "gugu-a1b2c3d4.253668345.xyz");
+  const sigOk = await verifyReleaseKey("test-secret", "11111111-2222-3333-4444-555555555555", "gugu-a1b2c3d4.253668345.xyz", sig);
+  const sigBad = await verifyReleaseKey("test-secret", "11111111-2222-3333-4444-555555555555", "bridge.253668345.xyz", sig);
+  check("Worker 安全守卫：严格隔离 gemini-bridge 且 HMAC releaseKey 校验有效", () => {
+    assert.equal(isManagedTunnelName("gugu-a1b2c3d4"), true);
+    assert.equal(isManagedTunnelName("gemini-bridge"), false);
+    assert.equal(isManagedDnsName("gugu-a1b2c3d4.253668345.xyz", "253668345.xyz"), true);
+    assert.equal(isManagedDnsName("bridge.253668345.xyz", "253668345.xyz"), false);
+    assert.equal(isManagedDnsName("sub.gugu-a1b2c3d4.253668345.xyz", "253668345.xyz"), false);
+    assert.equal(sigOk, true);
+    assert.equal(sigBad, false);
+  });
+
+  const brokerRes = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    brokerUrl: "https://tunnel-api.253668345.xyz",
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    fetchImpl: async () => ({
+      ok: true,
+      status: 201,
+      json: async () => ({
+        ok: true,
+        url: "https://gugu-deadbeef.253668345.xyz",
+        hostname: "gugu-deadbeef.253668345.xyz",
+        tunnelId: "11111111-2222-3333-4444-555555555555",
+        token: "fake-token-123",
+        releaseKey: "fake-release-456",
+      }),
+    }),
+    spawnImpl: () => ({ exitCode: null, kill() {} }),
+    probe: async () => true,
+  });
+  check("客户端优先通过专属发号机建连并返回 releaseKey 租约", () => {
+    assert.equal(brokerRes.provider, "broker");
+    assert.equal(brokerRes.url, "https://gugu-deadbeef.253668345.xyz");
+    assert.equal(brokerRes.fallbackUsed, false);
+    assert.equal(brokerRes.lease?.releaseKey, "fake-release-456");
+  });
+
+  const brokerCalls = [];
+  let deletedOnFail = false;
+  const brokerFailFallback = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    brokerUrl: "https://tunnel-api.253668345.xyz",
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    fetchImpl: async (_url, init) => {
+      if (init?.method === "DELETE") {
+        deletedOnFail = true;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          ok: true,
+          url: "https://gugu-cafebabe.253668345.xyz",
+          hostname: "gugu-cafebabe.253668345.xyz",
+          tunnelId: "11111111-2222-3333-4444-555555555555",
+          token: "fake-token-789",
+          releaseKey: "fake-release-999",
+        }),
+      };
+    },
+    spawnImpl: () => ({ exitCode: null, kill() {} }),
+    probe: async (u) => !u.includes("253668345.xyz"),
+    runners: {
+      cloudflare: async () => {
+        brokerCalls.push("cloudflare");
+        return { url: "https://fallback-ok." + "trycloudflare.com", err: "", child: { kill() {} } };
+      },
+      "localhost.run": async () => ({ url: "", err: "unused", child: null }),
+      serveo: async () => ({ url: "", err: "unused", child: null }),
+      pinggy: async () => ({ url: "", err: "unused", child: null }),
+    },
+  });
+  check("专属通道探活失败时立即释放租约并无缝回退到 TryCloudflare", () => {
+    assert.equal(deletedOnFail, true);
+    assert.equal(brokerFailFallback.provider, "cloudflare");
+    assert.equal(brokerFailFallback.url, "https://fallback-ok." + "trycloudflare.com");
+    assert.deepEqual(brokerCalls, ["cloudflare"]);
   });
 }
 

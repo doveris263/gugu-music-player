@@ -55,7 +55,7 @@ export function sanitizeText(input, maxLen = 4000) {
   s = s.replace(/(--(?:admin-key|tunnel-token)[=\s]+)("[^"]*"|'[^']*'|\S+)/gi, "$1<REDACTED>");
   // JSON / 键值对里的敏感字段
   s = s.replace(
-    /("(?:token|adminKey|admin_key|tunnelToken|authorization|cookie|set-cookie|password|secret)"\s*:\s*")([^"]+)(")/gi,
+    /("(?:token|adminKey|admin_key|tunnelToken|releaseKey|brokerToken|authorization|cookie|set-cookie|password|secret)"\s*:\s*")([^"]+)(")/gi,
     "$1<REDACTED>$3"
   );
   // 本机用户名（Windows / macOS / Linux）
@@ -69,7 +69,7 @@ export function sanitizeText(input, maxLen = 4000) {
   return s;
 }
 
-const SENSITIVE_KEY = /^(token|adminkey|admin_key|authorization|cookie|set-cookie|password|secret)$/i;
+const SENSITIVE_KEY = /^(token|adminkey|admin_key|tunneltoken|releasekey|brokertoken|authorization|cookie|set-cookie|password|secret)$/i;
 
 export function sanitizeData(val, depth = 0, seen = new WeakSet()) {
   if (val === null || val === undefined) return val;

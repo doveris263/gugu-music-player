@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { initLog, recordError, getErrorLogPath } from "../server/log.js";
-import { establishTunnel, buildTunnelFailureAdvice } from "./tunnel.mjs";
+import { establishTunnel, buildTunnelFailureAdvice, releaseBrokerLease, DEFAULT_BROKER_URL } from "./tunnel.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN_DIR = path.join(ROOT, ".bin");
@@ -29,13 +29,16 @@ let PORT = PREFERRED_PORT;
 const TUNNEL_PROVIDER = String(arg("tunnel", process.env.GUGU_TUNNEL_PROVIDER || "auto")).trim().toLowerCase();
 const PUBLIC_URL_OVERRIDE = String(arg("public-url", process.env.GUGU_PUBLIC_URL || "")).trim();
 const TUNNEL_TOKEN = String(arg("tunnel-token", process.env.GUGU_TUNNEL_TOKEN || "")).trim();
+const BROKER_URL = argv.includes("--no-broker")
+  ? "none"
+  : String(arg("broker-url", process.env.GUGU_BROKER_URL || DEFAULT_BROKER_URL)).trim();
 const WANT_TUNNEL = !argv.includes("--no-tunnel") && TUNNEL_PROVIDER !== "none";
 const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.4";
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.5";
   } catch {
-    return "1.2.4";
+    return "1.2.5";
   }
 })();
 initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });
@@ -127,6 +130,7 @@ for (const needed of ["server/index.js", "public/manifest.json"]) {
 // 那时如果 shutdown 还没定义、closing 还在 TDZ，就会抛 ReferenceError 盖住真正的错误。
 const children = new Set();
 let closing = false;
+let activeLease = null;
 function trackChild(ch) {
   if (!ch) return ch;
   children.add(ch);
@@ -145,6 +149,15 @@ function shutdown(code = 0) {
   if (closing) return;
   closing = true;
   killAllChildren();
+  const leaseToFree = activeLease;
+  activeLease = null;
+  if (leaseToFree) {
+    Promise.race([
+      releaseBrokerLease(leaseToFree),
+      new Promise((r) => setTimeout(r, 2500)),
+    ]).finally(() => process.exit(code));
+    return;
+  }
   setTimeout(() => process.exit(code), 300).unref?.();
 }
 process.on("SIGINT", () => shutdown(0));
@@ -364,7 +377,7 @@ let tunnelReady = false;
 let tunnelErr = "";
 let tunnelResult = null;
 if (WANT_TUNNEL) {
-  const needCf = !PUBLIC_URL_OVERRIDE && (TUNNEL_TOKEN || TUNNEL_PROVIDER === "auto" || TUNNEL_PROVIDER === "cloudflare" || TUNNEL_PROVIDER === "cf");
+  const needCf = !PUBLIC_URL_OVERRIDE && (TUNNEL_TOKEN || TUNNEL_PROVIDER === "auto" || TUNNEL_PROVIDER === "broker" || TUNNEL_PROVIDER === "cloudflare" || TUNNEL_PROVIDER === "cf");
   const cfAvailable = needCf ? await ensureCloudflared() : fs.existsSync(cfPath);
   const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 35000);
   tunnelResult = await establishTunnel({
@@ -375,10 +388,12 @@ if (WANT_TUNNEL) {
     provider: TUNNEL_PROVIDER,
     publicUrl: PUBLIC_URL_OVERRIDE,
     tunnelToken: TUNNEL_TOKEN,
+    brokerUrl: BROKER_URL,
     timeoutMs: perTry,
     onStatus: (msg) => say(c.dim + `  ${msg}` + c.reset),
   });
   if (tunnelResult.child) trackChild(tunnelResult.child);
+  if (tunnelResult.lease) activeLease = tunnelResult.lease;
   publicUrl = tunnelResult.url;
   tunnelErr = tunnelResult.err;
   tunnelReady = Boolean(tunnelResult.url) && !tunnelResult.notReady;
@@ -401,7 +416,10 @@ if (hasPublic) {
 if (hasPublic) {
   const copied = copyToClipboard(installUrl);
   say("");
-  if (tunnelResult?.fallbackUsed) {
+  if (tunnelResult?.provider === "broker") {
+    say(`  ${c.green}${c.bold}已建立专属公网通道（免 429，无拦截页）${c.reset}`);
+    say("");
+  } else if (tunnelResult?.fallbackUsed) {
     say(`  ${c.yellow}${c.bold}已自动切换到备用公网通道（${tunnelResult.provider}）${c.reset}`);
     if (tunnelResult.interstitial) {
       say(`  ${c.yellow}注意：该备用通道带浏览器警告页——首次在 OBR 里打开面板如看到英文「Continue to Site」，点一次即可正常显示。${c.reset}`);
