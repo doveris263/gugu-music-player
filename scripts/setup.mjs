@@ -389,11 +389,12 @@ async function ensureCloudflared() {
 let tunnelReady = false;
 let tunnelErr = "";
 let tunnelResult = null;
+let savedLeaseAtStart = null;
 if (WANT_TUNNEL) {
   const needCf = !PUBLIC_URL_OVERRIDE && (TUNNEL_TOKEN || TUNNEL_PROVIDER === "auto" || TUNNEL_PROVIDER === "broker" || TUNNEL_PROVIDER === "cloudflare" || TUNNEL_PROVIDER === "cf");
   const cfAvailable = needCf ? await ensureCloudflared() : fs.existsSync(cfPath);
   const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 35000);
-  const savedLease = loadSavedBrokerLease();
+  savedLeaseAtStart = loadSavedBrokerLease();
   tunnelResult = await establishTunnel({
     port: PORT,
     rootDir: ROOT,
@@ -403,7 +404,7 @@ if (WANT_TUNNEL) {
     publicUrl: PUBLIC_URL_OVERRIDE,
     tunnelToken: TUNNEL_TOKEN,
     brokerUrl: BROKER_URL,
-    savedLease,
+    savedLease: savedLeaseAtStart,
     timeoutMs: perTry,
     onStatus: (msg) => say(c.dim + `  ${msg}` + c.reset),
   });
@@ -435,13 +436,21 @@ if (hasPublic) {
   const copied = copyToClipboard(installUrl);
   say("");
   if (tunnelResult?.provider === "broker") {
-    say(
-      `  ${c.green}${c.bold}` +
-        (tunnelResult.reused
-          ? "已恢复你的专属固定地址（装一次永久有效，不用再重粘）"
-          : "已建立你的专属固定地址（已保存本机，下次重启地址不变）") +
-        c.reset
-    );
+    const leaseReplaced =
+      !tunnelResult.reused &&
+      Boolean(savedLeaseAtStart?.hostname) &&
+      savedLeaseAtStart.hostname !== tunnelResult.lease?.hostname;
+    if (leaseReplaced) {
+      say(`  ${c.yellow}${c.bold}你上次的固定地址已过期/被回收，已为你换新并复制到剪贴板，请在 OBR 中重新粘贴一次。${c.reset}`);
+    } else {
+      say(
+        `  ${c.green}${c.bold}` +
+          (tunnelResult.reused
+            ? "已恢复你的专属固定地址（装一次永久有效，不用再重粘）"
+            : "已建立你的专属固定地址（已保存本机，下次重启地址不变）") +
+          c.reset
+      );
+    }
     say("");
   } else if (tunnelResult?.fallbackUsed) {
     say(`  ${c.yellow}${c.bold}已自动切换到备用公网通道（${tunnelResult.provider}）${c.reset}`);
