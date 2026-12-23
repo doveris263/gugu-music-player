@@ -76,7 +76,10 @@ export function getUpdateState() {  const st = readState();
 export async function checkForUpdate() {
   const headers = { "User-Agent": "gugu-music-player", Accept: "application/vnd.github+json" };
   try {
-    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers });
+    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
     if (!r.ok) return { ok: false, error: `GitHub 返回 ${r.status}` };
     const j = await r.json();
     const tag = String(j.tag_name || "").trim();
@@ -98,11 +101,24 @@ export async function downloadUpdate(onLog = () => {}) {
   if (!url) return { ok: false, error: "没有找到下载地址" };
 
   fs.mkdirSync(UPDATE_DIR, { recursive: true });
-  const zipPath = path.join(UPDATE_DIR, `v${st.latest}.zip`);
+  const cleanVer = String(st.latest || "").replace(/^v/i, "");
+  const zipPath = path.join(UPDATE_DIR, `v${cleanVer}.zip`);
+  const zipTmp = `${zipPath}.tmp`;
   onLog(`下载 ${url}`);
-  const res = await fetch(url, { headers: { "User-Agent": "gugu-music-player" } });
+  const res = await fetch(url, {
+    headers: { "User-Agent": "gugu-music-player" },
+    signal: AbortSignal.timeout(120000),
+  });
   if (!res.ok) return { ok: false, error: `下载失败 ${res.status}` };
-  await pipeline(res.body, createWriteStream(zipPath));
+  try {
+    await pipeline(res.body, createWriteStream(zipTmp));
+    fs.renameSync(zipTmp, zipPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(zipTmp)) fs.unlinkSync(zipTmp);
+    } catch {}
+    throw err;
+  }
 
   // 解压（用系统自带 tar，Windows 10+ 都有）
   fs.rmSync(PENDING, { recursive: true, force: true });

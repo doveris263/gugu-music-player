@@ -462,6 +462,8 @@ export class Engine {
     });
     this.audio.addEventListener("playing", () => {
       // 只有真的出声了才会触发，用来区分「状态在走」和「确实在播」
+      this.stallReported = false;
+      this.buffering = false;
       if (this.reportedPlaying !== this.src) {
         this.reportedPlaying = this.src;
         report("audio-playing", { kind: this.kind, time: Math.round(this.audio.currentTime) });
@@ -487,11 +489,6 @@ export class Engine {
     });
     this.audio.addEventListener("seeking", () => {
       this.buffering = true;
-      this.emitStatus();
-    });
-    this.audio.addEventListener("playing", () => {
-      this.stallReported = false;
-      this.buffering = false;
       this.emitStatus();
     });
     this.audio.addEventListener("seeked", () => this.emitStatus());
@@ -525,6 +522,8 @@ export class Engine {
       // 切歌不淡出：旧曲立刻被替换，多一段淡出只会让人觉得「点了没反应」。
       // 新曲用短淡入收一下开头，避免爆音。
       this.shortFade = true;
+      this.buffering = false;
+      this.stallReported = false;
       this.src = track.src;
       this.pendingSeek = this.target();
       // 服务端给的是相对路径，用自己访问到的地址解析（避免拿到 localhost）

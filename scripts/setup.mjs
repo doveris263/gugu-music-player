@@ -1,8 +1,11 @@
-// 一键启动脚本：检查环境 → 起服务 →（可选）拉一条公网隧道 → 打印可粘贴的安装链接。
+// 一键启动脚本：检查环境 → 起服务 →（可选）拉一条公网隧道（主通道 + 自动降级备用通道）→ 打印可粘贴的安装链接。
 //
 // 用法：
-//   node scripts/setup.mjs              正常启动（有 cloudflared 就开隧道）
-//   node scripts/setup.mjs --no-tunnel  只在本机/局域网跑
+//   node scripts/setup.mjs                                  正常启动（Cloudflare 优先，429/失败时自动降级备用通道）
+//   node scripts/setup.mjs --no-tunnel                      只在本机/局域网跑
+//   node scripts/setup.mjs --tunnel localhost.run           指定公网隧道（auto | cloudflare | localhost.run | serveo）
+//   node scripts/setup.mjs --public-url https://你的域名    使用自备固定公网地址（跳过免费临时隧道）
+//   node scripts/setup.mjs --tunnel-token <token> --public-url https://你的域名  使用 Cloudflare 固定隧道
 //   node scripts/setup.mjs --port 9000
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -10,23 +13,29 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { initLog, recordError, getErrorLogPath } from "../server/log.js";
+import { establishTunnel, buildTunnelFailureAdvice } from "./tunnel.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN_DIR = path.join(ROOT, ".bin");
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
+  const inline = argv.find((a) => a.startsWith(`--${name}=`));
+  if (inline !== undefined) return inline.slice(name.length + 3);
   const i = argv.indexOf(`--${name}`);
   return i !== -1 && argv[i + 1] ? argv[i + 1] : fallback;
 };
 const PREFERRED_PORT = Number(arg("port", process.env.PORT || 8787));
 let PORT = PREFERRED_PORT;
-const WANT_TUNNEL = !argv.includes("--no-tunnel");
+const TUNNEL_PROVIDER = String(arg("tunnel", process.env.GUGU_TUNNEL_PROVIDER || "auto")).trim().toLowerCase();
+const PUBLIC_URL_OVERRIDE = String(arg("public-url", process.env.GUGU_PUBLIC_URL || "")).trim();
+const TUNNEL_TOKEN = String(arg("tunnel-token", process.env.GUGU_TUNNEL_TOKEN || "")).trim();
+const WANT_TUNNEL = !argv.includes("--no-tunnel") && TUNNEL_PROVIDER !== "none";
 const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.2";
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.3";
   } catch {
-    return "1.2.2";
+    return "1.2.3";
   }
 })();
 initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });
@@ -116,20 +125,31 @@ for (const needed of ["server/index.js", "public/manifest.json"]) {
 // ---------- 2. 起服务 ----------
 // 清理逻辑必须先声明：子进程可能在下面任何 await 之前就退出（例如端口被占用），
 // 那时如果 shutdown 还没定义、closing 还在 TDZ，就会抛 ReferenceError 盖住真正的错误。
-const children = [];
+const children = new Set();
 let closing = false;
-function shutdown(code = 0) {
-  if (closing) return;
-  closing = true;
+function trackChild(ch) {
+  if (!ch) return ch;
+  children.add(ch);
+  ch.once("exit", () => children.delete(ch));
+  return ch;
+}
+function killAllChildren() {
   for (const ch of children) {
     try {
       ch.kill();
     } catch {}
   }
-  setTimeout(() => process.exit(code), 300);
+  children.clear();
+}
+function shutdown(code = 0) {
+  if (closing) return;
+  closing = true;
+  killAllChildren();
+  setTimeout(() => process.exit(code), 300).unref?.();
 }
 process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
+process.on("exit", () => killAllChildren());
 process.on("uncaughtException", (err) => {
   const p = recordError({ category: "启动脚本异常", source: "scripts/setup.mjs", message: err?.message || String(err), error: err });
   say(c.red + `\n  出错了：${err && err.message ? err.message : err}\n` + c.reset);
@@ -219,11 +239,12 @@ function lastKnownUrl() {
 
 const serverArgs = [path.join(ROOT, "server/index.js"), "--port", String(PORT)];
 if (process.env.DATA_DIR || argv.includes("--data")) serverArgs.push("--data", DATA_DIR);
-const server = spawn(process.execPath, serverArgs, {
-  cwd: ROOT,
-  stdio: ["ignore", "inherit", "inherit"],
-});
-children.push(server);
+const server = trackChild(
+  spawn(process.execPath, serverArgs, {
+    cwd: ROOT,
+    stdio: ["ignore", "inherit", "inherit"],
+  })
+);
 let serverUp = false;
 server.on("exit", (code) => {
   if (!serverUp) {
@@ -261,7 +282,7 @@ async function waitHealth(timeoutMs = 15000) {
   while (Date.now() - started < timeoutMs) {
     if (server.exitCode !== null) return false;
     try {
-      const r = await fetch(`http://localhost:${PORT}/api/health`);
+      const r = await fetch(`http://127.0.0.1:${PORT}/api/health`);
       streak = r.ok ? streak + 1 : 0;
       if (streak >= 2) return true;
     } catch {
@@ -308,7 +329,7 @@ async function ensureCloudflared() {
   const asset = cfAsset();
   say(c.dim + `  首次运行：下载 cloudflared（约 50MB，只需一次）…` + c.reset);
   try {
-    const res = await fetch(asset.url);
+    const res = await fetch(asset.url, { signal: AbortSignal.timeout(90000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
     fs.mkdirSync(BIN_DIR, { recursive: true });
@@ -332,111 +353,35 @@ async function ensureCloudflared() {
       error: err,
       context: { target: cfDownloaded },
     });
-    say(c.yellow + `  自动下载失败（${err.message}）。` + c.reset);
-    say(c.dim + `  国内网络常常连不上 GitHub，可以手动下载后放到这个位置：` + c.reset);
-    say(c.dim + `    ${asset.url}` + c.reset);
-    say(c.dim + `    ${cfDownloaded}` + c.reset);
-    say(c.yellow + `  本次先以「本机模式」运行——只有这台电脑能访问。` + c.reset);
+    say(c.yellow + `  cloudflared 自动下载失败（${err.message}），将尝试备用公网通道…` + c.reset);
+    say(c.dim + `  如需手动安装 cloudflared，可下载后放到：${cfDownloaded}` + c.reset);
     if (p) say(c.dim + `  错误详情已写入：${p}（可直接发给豆包等 AI 排查）` + c.reset);
     return false;
   }
 }
 
-// 单次尝试：起一个 cloudflared，等它打印 trycloudflare 地址
-function cfLine(line) {
-  return String(line)
-    .replace(/\u001b\[[0-9;]*m/g, "")
-    .replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, "")
-    .trim()
-    .slice(0, 180);
-}
-
-function tryTunnelOnce(timeoutMs) {
-  return new Promise((resolve) => {
-    const tunnel = spawn(cfPath, ["tunnel", "--url", `http://localhost:${PORT}`, "--no-autoupdate"], {
-      cwd: ROOT,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    children.push(tunnel);
-
-    let settled = false;
-    let lastErr = "";
-    const done = (url) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (!url) {
-        try { tunnel.kill(); } catch {}
-      }
-      resolve({ url: url || "", err: lastErr });
-    };
-    const onData = (chunk) => {
-      const text = chunk.toString();
-      for (const raw of text.split(/\r?\n/)) {
-        if (!raw.trim()) continue;
-        if (/ERR|failed|error|denied/i.test(raw)) lastErr = cfLine(raw);
-      }
-      const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text);
-      if (m) done(m[0]);
-    };
-    tunnel.stdout.on("data", onData);
-    tunnel.stderr.on("data", onData);
-    const timer = setTimeout(() => done(""), timeoutMs);
-    tunnel.on("exit", () => done(""));
-    tunnel.on("error", (err) => {
-      lastErr = String(err.message || err);
-      done("");
-    });
-  });
-}
-
-// 公网地址刚生成时还不可达，确认一下再交给用户
-async function probePublic(base, timeoutMs = 45000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 5000);
-      const res = await fetch(`${base}/api/health`, { signal: ctl.signal });
-      clearTimeout(t);
-      if (res.ok) return true;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-  return false;
-}
-
-async function startTunnel() {
-  if (!(await ensureCloudflared())) return { url: "", err: "cloudflared 缺失（自动下载失败）" };
-  say(c.dim + "  正在建立公网隧道…" + c.reset);
-
-  const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 40000);
-  const attempts = Number(process.env.GUGU_TUNNEL_RETRY || 2);
-  let last = { url: "", err: "" };
-
-  for (let i = 1; i <= attempts; i++) {
-    if (i > 1) {
-      say(c.yellow + `  第 ${i - 1} 次没连上，正在重试…` + c.reset);
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    last = await tryTunnelOnce(perTry);
-    if (last.url) {
-      say(c.dim + "  正在确认公网地址可用…" + c.reset);
-      if (await probePublic(last.url)) return last;
-      // 地址生成了但公网还没生效：仍然返回，交给下面提示「等一会儿再装」
-      return { url: last.url, err: "", notReady: true };
-    }
-  }
-  return last;
-}
-
 let tunnelReady = false;
 let tunnelErr = "";
+let tunnelResult = null;
 if (WANT_TUNNEL) {
-  const r = await startTunnel();
-  publicUrl = r.url;
-  tunnelErr = r.err;
-  tunnelReady = Boolean(r.url) && !r.notReady;
+  const needCf = !PUBLIC_URL_OVERRIDE && (TUNNEL_TOKEN || TUNNEL_PROVIDER === "auto" || TUNNEL_PROVIDER === "cloudflare" || TUNNEL_PROVIDER === "cf");
+  const cfAvailable = needCf ? await ensureCloudflared() : fs.existsSync(cfPath);
+  const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 35000);
+  tunnelResult = await establishTunnel({
+    port: PORT,
+    rootDir: ROOT,
+    cfPath,
+    cfAvailable,
+    provider: TUNNEL_PROVIDER,
+    publicUrl: PUBLIC_URL_OVERRIDE,
+    tunnelToken: TUNNEL_TOKEN,
+    timeoutMs: perTry,
+    onStatus: (msg) => say(c.dim + `  ${msg}` + c.reset),
+  });
+  if (tunnelResult.child) trackChild(tunnelResult.child);
+  publicUrl = tunnelResult.url;
+  tunnelErr = tunnelResult.err;
+  tunnelReady = Boolean(tunnelResult.url) && !tunnelResult.notReady;
 }
 
 // ---------- 4. 结果 ----------
@@ -456,6 +401,16 @@ if (hasPublic) {
 if (hasPublic) {
   const copied = copyToClipboard(installUrl);
   say("");
+  if (tunnelResult?.fallbackUsed) {
+    say(`  ${c.yellow}${c.bold}已自动切换到备用公网通道（${tunnelResult.provider}）${c.reset}`);
+    say(`  ${c.dim}Cloudflare 临时隧道本次受限，已无缝启用备用通道，玩家可正常使用。${c.reset}`);
+    if (tunnelResult.proxyInfo?.tunAdapters?.length) {
+      say(`  ${c.dim}提示：检测到本机虚拟网卡/TUN（${tunnelResult.proxyInfo.tunAdapters.join("、")}）；如需恢复 Cloudflare 通道，关闭 TUN/代理后重启即可。${c.reset}`);
+    } else if (tunnelResult.proxyInfo?.hasAnyProxy) {
+      say(`  ${c.dim}提示：检测到本机开启了代理；如需恢复 Cloudflare 通道，关闭代理/TUN 后重启即可。${c.reset}`);
+    }
+    say("");
+  }
   if (!tunnelReady) {
     say(`  ${c.yellow}地址已生成，但公网还没完全生效${c.reset}`);
     say(`  ${c.dim}等 10～30 秒再粘进扩展；粘进去打不开就等一会儿重试一次。${c.reset}`);
@@ -470,38 +425,35 @@ if (hasPublic) {
   say(`  ${c.bold}安装方法${c.reset}：左下角三个点 → Extension → 右上角加号 → 粘贴`);
   say(`  ${c.dim}（地址已复制，直接粘贴即可；没复制成功就三击上面那行地址）${c.reset}`);
   say("");
+} else if (tunnelResult?.namedOnly) {
+  say("");
+  say(`  ${c.green}${c.bold}Cloudflare 固定隧道已连接${c.reset}`);
+  say(`  ${c.dim}请在 OBR 中粘贴你在 Cloudflare 控制台绑定的域名 + /manifest.json${c.reset}`);
+  say(`  ${c.dim}下次启动可同时传入 --public-url https://你的域名 以自动显示和复制完整地址。${c.reset}`);
+  say("");
 } else if (WANT_TUNNEL) {
   say("");
   say(`  ${c.red}${c.bold}公网隧道没连上${c.reset}${c.red} —— 这个插件现在只有你自己能打开，玩家那边是空的${c.reset}`);
-  const limited = /429|rate limit|Tunnelstore/i.test(tunnelErr);
-  const netBad = /dial tcp|timeout|no such host|connection refused|network is unreachable|EOF/i.test(tunnelErr);
-  const why = limited
-    ? "Cloudflare 拒绝了这次建隧道（同一个网络短时间内建得太多）"
-    : netBad
-      ? "这台电脑连不上 Cloudflare（多半是代理、加速器或防火墙拦了）"
-      : "cloudflared 没能建起隧道";
-  const steps = limited
-    ? [
-        "1. 等 1～3 分钟，再运行一次「点这个启动程序」",
-        "2. 急着用就换手机热点，马上就能建起来",
-        "3. 这是 Cloudflare 对免费隧道的临时限流，和插件本身无关",
-      ]
-    : [
-        "1. 关掉代理、加速器、VPN，再运行一次「点这个启动程序」",
-        "2. 还不行就换手机热点试一次（能连上 Cloudflare 就行）",
-        "3. 公司/学校网络经常把 cloudflared 拦掉，换网络最快",
-      ];
-  say(`  ${c.dim}原因：${why}${c.reset}`);
+  const advice = buildTunnelFailureAdvice({
+    attempts: tunnelResult?.attempts || [],
+    proxyInfo: tunnelResult?.proxyInfo || {},
+  });
+  say(`  ${c.dim}原因：${advice.why}${c.reset}`);
   if (tunnelErr) say(`  ${c.dim}${tunnelErr}${c.reset}`);
   say("");
   say(`  ${c.bold}怎么办${c.reset}`);
-  for (const s of steps) say(`  ${c.dim}${s}${c.reset}`);
+  for (const s of advice.steps) say(`  ${c.dim}${s}${c.reset}`);
   say("");
   const errPath = recordError({
     category: "公网隧道",
     source: "scripts/setup.mjs",
-    message: `公网隧道未连接：${why}`,
-    context: { port: PORT, tunnelErr },
+    message: `公网隧道未连接：${advice.why}`,
+    context: {
+      port: PORT,
+      tunnelErr,
+      proxyInfo: tunnelResult?.proxyInfo,
+      attempts: tunnelResult?.attempts,
+    },
   });
   if (errPath) say(`  ${c.dim}已生成详尽错误日志：${errPath}（可直接发给豆包等 AI 排查修复）${c.reset}`);
   say(`  ${c.dim}下面这个只能这台电脑打开，不要拿它装到房间里：${localUrl}${c.reset}`);

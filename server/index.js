@@ -144,13 +144,22 @@ const text = (req, res, status, body) => {
 const readJson = (req, limit = 512 * 1024) =>
   new Promise((resolve, reject) => {
     let size = 0;
+    let done = false;
     const chunks = [];
     req.on("data", (c) => {
+      if (done) return;
       size += c.length;
-      if (size > limit) return reject(Object.assign(new Error("请求体过大"), { statusCode: 413 }));
+      if (size > limit) {
+        done = true;
+        chunks.length = 0;
+        req.resume();
+        return reject(Object.assign(new Error("请求体过大"), { statusCode: 413 }));
+      }
       chunks.push(c);
     });
     req.on("end", () => {
+      if (done) return;
+      done = true;
       if (!chunks.length) return resolve({});
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
@@ -158,7 +167,11 @@ const readJson = (req, limit = 512 * 1024) =>
         reject(Object.assign(new Error("JSON 解析失败"), { statusCode: 400 }));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
   });
 
 const parseUrl = (req) => {
@@ -168,6 +181,21 @@ const parseUrl = (req) => {
     ? { pathname: raw, search: new URLSearchParams() }
     : { pathname: raw.slice(0, i), search: new URLSearchParams(raw.slice(i + 1)) };
 };
+
+function pipeFileStream(res, rs) {
+  rs.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(500);
+      res.end();
+    } else {
+      res.destroy();
+    }
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) rs.destroy();
+  });
+  rs.pipe(res);
+}
 
 function serveStatic(req, res, urlPath) {
   let rel;
@@ -203,7 +231,7 @@ function serveStatic(req, res, urlPath) {
     res.end();
     return true;
   }
-  fs.createReadStream(abs).pipe(res);
+  pipeFileStream(res, fs.createReadStream(abs));
   return true;
 }
 
@@ -225,7 +253,7 @@ function serveFileRange(req, res, absPath, contentType) {
   if (!range) {
     res.writeHead(200, { "Content-Length": stat.size });
     if (req.method === "HEAD") return res.end(), true;
-    fs.createReadStream(absPath).pipe(res);
+    pipeFileStream(res, fs.createReadStream(absPath));
     return true;
   }
 
@@ -245,7 +273,7 @@ function serveFileRange(req, res, absPath, contentType) {
   end = Math.min(end, stat.size - 1);
   res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${stat.size}`, "Content-Length": end - start + 1 });
   if (req.method === "HEAD") return res.end(), true;
-  fs.createReadStream(absPath, { start, end }).pipe(res);
+  pipeFileStream(res, fs.createReadStream(absPath, { start, end }));
   return true;
 }
 
@@ -270,7 +298,10 @@ function pipeUpstream(req, res, upstream, contentType) {
   }
   const stream = Readable.fromWeb(upstream.body);
   stream.on("error", () => res.destroy());
-  req.on("close", () => stream.destroy());
+  // Node 18+/24 里 GET 请求的 req 'close' 会在响应发完前触发，必须监听 res 'close'
+  res.on("close", () => {
+    if (!res.writableEnded) stream.destroy();
+  });
   stream.pipe(res);
   return true;
 }
@@ -1344,9 +1375,20 @@ async function proxyRemote(req, res, roomId, track, retried = false) {
 
   let upstream;
   const tUp = Date.now();
+  const ac = new AbortController();
+  const headerTimer = setTimeout(() => ac.abort(new Error("上游音频响应超时")), 20000);
+  const onPrematureClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  res.on("close", onPrematureClose);
   try {
-    upstream = await fetch(track.srcUrl, { headers, redirect: "follow" });
+    upstream = await fetch(track.srcUrl, { headers, redirect: "follow", signal: ac.signal });
+    clearTimeout(headerTimer);
+    res.off("close", onPrematureClose);
   } catch (err) {
+    clearTimeout(headerTimer);
+    res.off("close", onPrematureClose);
+    if (res.writableEnded || res.destroyed) return;
     recordError({
       category: "音频代理",
       source: "server/index.js",
@@ -1425,9 +1467,13 @@ const server = http.createServer(async (req, res) => {
       const m = r.regex.exec(pathname);
       if (!m) continue;
       const params = {};
-      r.keys.forEach((k, i) => {
-        params[k] = decodeURIComponent(m[i + 1]);
-      });
+      try {
+        r.keys.forEach((k, i) => {
+          params[k] = decodeURIComponent(m[i + 1]);
+        });
+      } catch {
+        return json(req, res, 400, { error: "请求路径无效" });
+      }
       if (params.room) {
         params.room = cleanRoomId(params.room);
         if (!params.room) return json(req, res, 400, { error: "房间号无效" });

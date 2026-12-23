@@ -87,11 +87,18 @@ export class Store {
       const room = this.rooms.get(roomId);
       if (!room) return;
       const target = path.join(this.roomsDir, `${roomId}.json`);
+      const tmp = `${target}.tmp`;
+      const payload = JSON.stringify(room, null, 2);
       try {
-        fs.writeFileSync(`${target}.tmp`, JSON.stringify(room, null, 2));
-        fs.renameSync(`${target}.tmp`, target);
+        fs.writeFileSync(tmp, payload);
+        fs.renameSync(tmp, target);
       } catch (err) {
-        console.error("[rooms] 存档失败", err.message);
+        try {
+          fs.writeFileSync(target, payload);
+          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        } catch (err2) {
+          console.error("[rooms] 存档失败", err2.message || err.message);
+        }
       }
     }, 200);
     t.unref?.();
@@ -294,6 +301,14 @@ export class Store {
         if (cmd.op === "remove") return { ok: this.removeTrack(roomId, String(cmd.trackId)) };
         freeze();
         if (cmd.op === "clear") {
+          const dir = this.tracksDir(roomId);
+          for (const t of room.playlist) {
+            if (t.kind === "upload" && t.fileName) {
+              try {
+                fs.unlinkSync(path.join(dir, t.fileName));
+              } catch {}
+            }
+          }
           room.playlist = [];
           room.playback.trackId = null;
           room.playback.playing = false;

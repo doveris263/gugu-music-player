@@ -12,6 +12,7 @@ const MAX_TIMELINE = 50; // 错误日志里附带最近 50 条时间线
 const MD_DISPLAY_ERRORS = 40; // 错误日志.md 展示最近 40 条详情
 const TUNNEL_HOST = "try" + "cloudflare" + ".com";
 const TUNNEL_RE = new RegExp(`https:\\/\\/[a-z0-9-]+\\.${TUNNEL_HOST.replace(/\./g, "\\.")}`, "gi");
+const BACKUP_TUNNEL_RE = /https:\/\/[a-z0-9.-]+\.(lhr\.life|serveo\.net|serveousercontent\.com|pinggy\.link|pinggy\.io)/gi;
 
 let stream = null;
 let written = 0;
@@ -20,7 +21,7 @@ let dataDirPath = "";
 let errorsJsonlPath = "";
 let errorLogPath = "";
 let meta = {
-  version: "1.2.2",
+  version: "1.2.3",
   port: null,
   host: "",
   needsKey: false,
@@ -50,11 +51,11 @@ export function sanitizeText(input, maxLen = 4000) {
   s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1<REDACTED>");
   // URL 参数里的 token / adminKey / key / secret
   s = s.replace(/([?&](?:token|adminKey|admin_key|key|secret)=)[^&#\s"'`]+/gi, "$1<REDACTED>");
-  // 命令行参数 --admin-key xxx 或 --admin-key=xxx
-  s = s.replace(/(--admin-key[=\s]+)("[^"]*"|'[^']*'|\S+)/gi, "$1<REDACTED>");
+  // 命令行参数 --admin-key / --tunnel-token xxx 或 =xxx
+  s = s.replace(/(--(?:admin-key|tunnel-token)[=\s]+)("[^"]*"|'[^']*'|\S+)/gi, "$1<REDACTED>");
   // JSON / 键值对里的敏感字段
   s = s.replace(
-    /("(?:token|adminKey|admin_key|authorization|cookie|set-cookie|password|secret)"\s*:\s*")([^"]+)(")/gi,
+    /("(?:token|adminKey|admin_key|tunnelToken|authorization|cookie|set-cookie|password|secret)"\s*:\s*")([^"]+)(")/gi,
     "$1<REDACTED>$3"
   );
   // 本机用户名（Windows / macOS / Linux）
@@ -63,6 +64,7 @@ export function sanitizeText(input, maxLen = 4000) {
   s = s.replace(/(\/home\/)([^/\s"'`:]+)/g, "$1<USER>");
   // 公网临时隧道域名（防止误公开当前地址）
   s = s.replace(TUNNEL_RE, `https://<TUNNEL>.${TUNNEL_HOST}`);
+  s = s.replace(BACKUP_TUNNEL_RE, "https://<TUNNEL>.$1");
   if (s.length > maxLen) s = s.slice(0, maxLen) + `\n...（已截断，原长 ${s.length} 字符）`;
   return s;
 }
@@ -140,8 +142,11 @@ function guessHint(entry) {
   if (/audio-stall/i.test(hay)) {
     return "播放卡顿 / 缓冲不足：通常与 Cloudflare 隧道延迟或上行带宽有关，可检查网络或尝试降低音频码率。";
   }
+  if (/\b429\b|rate.?limit|quick tunnel provisioning failed|Tunnelstore/i.test(hay)) {
+    return "Cloudflare 免费临时隧道触发 429 限流：最常见原因是本机开着代理/VPN/Clash TUN 模式/加速器（导致换手机热点出口 IP 仍是同一共享节点），或运营商 CGNAT 共享 IP 被限流。请先彻底关闭代理与 TUN 后重试，程序也支持自动降级到备用通道（localhost.run / serveo.net[22+443] / pinggy.io[443]），或让同团队友代开黑框，或使用 `--public-url` / `--tunnel-token` 彻底告别 429。";
+  }
   if (/cloudflared|隧道|tunnel|GitHub/i.test(hay)) {
-    return "公网隧道下载或建连失败：国内网络常连不上 GitHub/Cloudflare，可检查代理或手动将 `cloudflared.exe` 放入 `.bin/` 或 `runtime/`。";
+    return "公网隧道下载或建连失败：国内网络常连不上 GitHub/Cloudflare，可检查代理或手动将 `cloudflared.exe` 放入 `.bin/` 或 `runtime/`，或改用 `--tunnel localhost.run` / `--public-url`。";
   }
   if (/主持密钥|需要主持密钥|admin.?key/i.test(hay)) {
     return "服务端启用了主持密钥（`--admin-key`），请在插件界面的密钥输入框填写一致的密钥，或去掉启动参数重试。";
@@ -298,7 +303,7 @@ function renderMarkdown(errors) {
     "这是一个 **Owlbear Rodeo（OBR）房间音乐插件「咕咕点歌台」**（零依赖 Node.js 18+ 后端 + 原生 ESM 前端 + 可选 cloudflared 隧道）。",
     "",
     "核心文件职责：",
-    "- `点这个启动程序.bat` / `scripts/setup.mjs`：启动入口、环境检查、端口冲突提示与公网隧道",
+    "- `点这个启动程序.bat` / `scripts/setup.mjs` / `scripts/tunnel.mjs`：启动入口、环境检查、端口冲突提示、代理检测与多通道公网隧道",
     "- `server/index.js`：HTTP 路由、静态资源、Range 音频分发、分片上传、音频直链、歌单表格导入导出、B 站代理、SSE / 长轮询、`/api/report` 上报",
     "- `server/update.js`：GitHub Releases 自动更新检查与下载",
     "- `server/rooms.js`：房间状态、主持权（90s 心跳）、歌单与分类、时间锚点同步、JSON 落盘",
@@ -314,7 +319,7 @@ function renderMarkdown(errors) {
     "",
     "## 运行环境",
     "",
-    `- **版本**：v${meta.version || "1.2.2"}`,
+    `- **版本**：v${meta.version || "1.2.3"}`,
     `- **最后更新时间**：${fullStamp(now)}（${now.toISOString()}）`,
     `- **操作系统 / 架构**：${os.platform()} ${os.arch()}（${os.release()}）`,
     `- **Node.js 版本**：${process.version}`,

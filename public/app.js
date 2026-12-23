@@ -55,7 +55,7 @@ const DIAG_MAX = 20;
 /** 前端构建标记：改了 public/ 下的前端代码就顺手改这里。
     浏览器把旧 app.js 留在内存里时，界面看上去一切正常但新功能就是不出现，
     这个字符串显示在「设置 → 诊断」里，一眼就能分清是代码没生效还是浏览器没刷新。 */
-const APP_BUILD = "2026-11-29 18:34";
+const APP_BUILD = "2026-12-23";
 
 const S = {
   upd: { current: "", latest: "", hasUpdate: false, autoUpdate: true, ready: false, readyVersion: "" },
@@ -1026,7 +1026,7 @@ function openCsvPicker() {
   inp.click();
 }
 
-async function importPlaylistCsv(file) {
+async function importPlaylistCsv(file, retried = false) {
   if (!file) return;
   const mine = { total: 0, done: 0, added: 0, skipped: 0, failed: 0, line: 0, title: "" };
   S.busy = "csv";
@@ -1049,10 +1049,10 @@ async function importPlaylistCsv(file) {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token()}` },
       body: JSON.stringify({ csvBase64 }),
     });
-    // 403 = 令牌过期（另一个窗口接手了）：换一张令牌再导一次，不让用户自己去想办法
-    if (res.status === 401 || res.status === 403) {
+    // 403 = 令牌过期（另一个窗口接手了）：换一张令牌再导一次，最多重试一次防死循环
+    if ((res.status === 401 || res.status === 403) && !retried) {
       if (!(await renewOwner())) throw new Error(S.claimError || "控制权失效，请重新取得控制权");
-      return importPlaylistCsv(file);
+      return importPlaylistCsv(file, true);
     }
     const head = await res.json().catch(() => ({}));
     if (!res.ok || !head.jobId) throw new Error(head.error || `导入失败（${res.status}）`);
@@ -1570,7 +1570,8 @@ async function loadUpdateState() {
 //   只隐藏 → 没有 pagehide，tick 继续（可能变慢）→ 已经在播的音频照旧，什么都不用改
 // 判据全部通过 report() 落到服务端日志，不依赖用户描述。
 // 测完确认结论后，把 PROBE_LIFECYCLE 置 false（或直接删掉这一段）即可。
-const PROBE_LIFECYCLE = true;
+// 默认关闭；排查 iOS/浮窗生命周期时在 URL 加上 ?probe=1 开启
+const PROBE_LIFECYCLE = new URLSearchParams(location.search).get("probe") === "1";
 const PROBE_TICKS = 12; // 每 10 秒一次，最多两分钟：够覆盖「开面板 → 播 → 关掉 → 等一会」这一串动作
 
 function probeLifecycle() {

@@ -491,6 +491,244 @@ console.log("\n[9] 错误日志.md 与长轮询 seq");
   });
 }
 
+console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
+{
+  const http = (await import("node:http")).default;
+  const {
+    classifyTunnelError,
+    detectProxyEnv,
+    detectTunAdapters,
+    envWithoutProxy,
+    probePublic,
+    establishTunnel,
+    buildTunnelFailureAdvice,
+  } = await import("../scripts/tunnel.mjs");
+  const { sanitizeText } = await import("../server/log.js");
+
+  check("429 限流文案能被准确分类", () => {
+    const c1 = classifyTunnelError("failed to request quick Tunnel: quick tunnel provisioning failed with status 429");
+    const c2 = classifyTunnelError("TUN-11063 Too Many Requests");
+    assert.equal(c1, "rate_limited");
+    assert.equal(c2, "rate_limited");
+  });
+
+  check("代理环境变量检测与剥离生效", () => {
+    const fakeEnv = {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      PATH: "C:\\Windows",
+    };
+    const info = detectProxyEnv(fakeEnv, "linux");
+    assert.equal(info.hasAnyProxy, true);
+    assert.ok(info.envVars.includes("HTTP_PROXY") && info.envVars.includes("HTTPS_PROXY"));
+    const stripped = envWithoutProxy(fakeEnv);
+    assert.equal(stripped.HTTP_PROXY, undefined);
+    assert.equal(stripped.HTTPS_PROXY, undefined);
+    assert.equal(stripped.NO_PROXY, "*");
+    assert.equal(stripped.PATH, "C:\\Windows");
+  });
+
+  const calls1 = [];
+  const res1 = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    cfPath: "cloudflared",
+    env: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    runners: {
+      cloudflare: async ({ env: e }) => {
+        calls1.push(`cloudflare:${e.HTTPS_PROXY ? "proxy" : "direct"}`);
+        return { url: "", err: "quick tunnel provisioning failed with status 429", child: null };
+      },
+      "localhost.run": async () => {
+        calls1.push("localhost.run");
+        return { url: "https://demo1234.lhr.life", err: "", child: { kill() {} } };
+      },
+      serveo: async () => {
+        calls1.push("serveo");
+        return { url: "", err: "unused", child: null };
+      },
+    },
+    probe: async () => true,
+  });
+  check("Cloudflare 429 时先绕过代理再自动降级到备用通道", () => {
+    assert.equal(res1.url, "https://demo1234.lhr.life");
+    assert.equal(res1.provider, "localhost.run");
+    assert.equal(res1.fallbackUsed, true);
+    assert.deepEqual(calls1, ["cloudflare:proxy", "cloudflare:direct", "localhost.run"]);
+  });
+
+  const calls2 = [];
+  const res2 = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    runners: {
+      cloudflare: async () => {
+        calls2.push("cloudflare");
+        return { url: "", err: "status 429", child: null };
+      },
+      "localhost.run": async () => {
+        calls2.push("localhost.run");
+        return { url: "", err: "ssh timeout", child: null };
+      },
+      serveo: async () => {
+        calls2.push("serveo");
+        return { url: "https://demo5678.serveo.net", err: "", child: { kill() {} } };
+      },
+    },
+    probe: async () => true,
+  });
+  check("备用通道 localhost.run 失败时继续降级到 serveo", () => {
+    assert.equal(res2.url, "https://demo5678.serveo.net");
+    assert.equal(res2.provider, "serveo");
+    assert.equal(res2.fallbackUsed, true);
+    assert.deepEqual(calls2, ["cloudflare", "localhost.run", "serveo"]);
+  });
+
+  const fakeServer = http.createServer((req, res) => {
+    if (req.url === "/html/api/health") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      return res.end("<html><body>Click to continue</body></html>");
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => fakeServer.listen(0, "127.0.0.1", r));
+  const p = fakeServer.address().port;
+  const htmlOk = await probePublic(`http://127.0.0.1:${p}/html`, { timeoutMs: 1200, intervalMs: 200 });
+  const jsonOk = await probePublic(`http://127.0.0.1:${p}`, { timeoutMs: 1200, intervalMs: 200 });
+  await new Promise((r) => fakeServer.close(r));
+  check("probePublic 拒绝 200 HTML 拦截页、仅放行 {ok:true} JSON", () => {
+    assert.equal(htmlOk, false);
+    assert.equal(jsonOk, true);
+  });
+
+  const customRes = await establishTunnel({
+    port: PORT,
+    publicUrl: "https://music.example.com/",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    probe: async () => true,
+  });
+  check("自定义 --public-url 直接生效", () => {
+    assert.equal(customRes.provider, "custom");
+    assert.equal(customRes.url, "https://music.example.com");
+    assert.equal(customRes.notReady, false);
+  });
+
+  const badUriRes = await fetch(`${BASE}/api/rooms/%E0%A4%A/now`);
+  check("畸形编码路径返回 400 而非 500", () => {
+    assert.equal(badUriRes.status, 400);
+  });
+
+  const clrRoom = "cleartest1";
+  const c = await json(
+    await fetch(`${BASE}/api/rooms/${clrRoom}/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: "gm-clr", name: "GMCLR" }),
+    })
+  );
+  const tok = c.body.token;
+  const up = await json(
+    await fetch(`${BASE}/api/rooms/${clrRoom}/tracks?name=${encodeURIComponent("清理测试.wav")}&duration=1`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok}` },
+      body: wav(1),
+    })
+  );
+  const trackDir = path.join(DATA, "tracks", clrRoom);
+  const beforeClearCount = fs.existsSync(trackDir) ? fs.readdirSync(trackDir).length : 0;
+  await fetch(`${BASE}/api/rooms/${clrRoom}/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+    body: JSON.stringify({ type: "playlist", op: "clear" }),
+  });
+  const afterClearFiles = fs.existsSync(trackDir) ? fs.readdirSync(trackDir) : [];
+  check("清空歌单会同步清理本地已上传音频文件", () => {
+    assert.ok(beforeClearCount >= 1, "上传后应存在音频文件");
+    assert.equal(afterClearFiles.length, 0, `清空后不应残留文件，实际：${afterClearFiles.join(",")}`);
+    assert.ok(up.body.track?.id);
+  });
+
+  check("log.js 脱敏备用隧道域名与 tunnel-token", () => {
+    const s = sanitizeText(
+      "https://abc123.lhr.life https://xyz.serveo.net https://demo.a.free.pinggy.link --tunnel-token eyJhIjoiMSJ9.abc.def"
+    );
+    assert.ok(!s.includes("abc123.lhr.life"), "lhr.life 未脱敏");
+    assert.ok(!s.includes("xyz.serveo.net"), "serveo.net 未脱敏");
+    assert.ok(!s.includes("demo.a.free.pinggy.link"), "pinggy.link 未脱敏");
+    assert.ok(!s.includes("eyJhIjoiMSJ9"), "tunnel-token 未脱敏");
+  });
+
+  check("TUN 虚拟网卡检测能点名代理网卡并忽略常规网卡", () => {
+    const fakeIfaces = {
+      WLAN: [{ family: "IPv4", address: "203.0.113.10", internal: false }],
+      "以太网": [{ family: "IPv4", address: "203.0.113.11", internal: false }],
+      "Loopback Pseudo-Interface 1": [{ family: "IPv4", address: "127.0.0.1", internal: true }],
+      "vEthernet (WSL)": [{ family: "IPv4", address: "203.0.113.12", internal: false }],
+      Meta: [{ family: "IPv4", address: "198.18.0.1", internal: false }],
+      "Wintun Userspace Tunnel": [{ family: "IPv4", address: "198.51.100.2", internal: false }],
+    };
+    const found = detectTunAdapters(fakeIfaces, "win32");
+    assert.deepEqual(found, ["Meta", "Wintun Userspace Tunnel"]);
+    const info = detectProxyEnv({}, "linux", fakeIfaces);
+    assert.equal(info.hasAnyProxy, true);
+    assert.deepEqual(info.tunAdapters, ["Meta", "Wintun Userspace Tunnel"]);
+    const advice = buildTunnelFailureAdvice({
+      attempts: [{ provider: "cloudflare", mode: "default", ok: false, kind: "rate_limited" }],
+      proxyInfo: info,
+    });
+    assert.ok(advice.why.includes("Meta"), "失败原因应点名 TUN 网卡");
+    assert.ok(advice.steps[0].includes("Wintun Userspace Tunnel"), "排错第 1 步应点名 TUN 网卡");
+  });
+
+  const calls3 = [];
+  const res3 = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    detectProxy: () => ({ envVars: [], systemProxyEnabled: false, systemProxyServer: "", tunAdapters: [], hasAnyProxy: false }),
+    runners: {
+      cloudflare: async () => {
+        calls3.push("cloudflare");
+        return { url: "", err: "status 429", child: null };
+      },
+      "localhost.run": async () => {
+        calls3.push("localhost.run");
+        return { url: "", err: "connect timeout", child: null };
+      },
+      serveo: async ({ sshPort = 22 } = {}) => {
+        calls3.push(`serveo:${sshPort}`);
+        return { url: "", err: "connection refused", child: null };
+      },
+      pinggy: async () => {
+        calls3.push("pinggy:443");
+        return { url: "https://demo9999.a.free.pinggy.link", err: "", child: { kill() {} } };
+      },
+    },
+    probe: async () => true,
+  });
+  check("22 端口被封时 serveo 自动切 443 重试并继续降级到 pinggy (443)", () => {
+    assert.equal(res3.url, "https://demo9999.a.free.pinggy.link");
+    assert.equal(res3.provider, "pinggy");
+    assert.equal(res3.fallbackUsed, true);
+    assert.deepEqual(calls3, ["cloudflare", "localhost.run", "serveo:22", "serveo:443", "pinggy:443"]);
+  });
+}
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
 fs.rmSync(DATA, { recursive: true, force: true });
 process.exit(fail ? 1 : 0);
