@@ -472,10 +472,22 @@ export async function releaseBrokerLease(lease, { fetchImpl = fetch, timeoutMs =
   }
 }
 
-/** 向自有域名发号机申请一条专属 Named Tunnel 租约。 */
-export async function requestBrokerLease(brokerUrl, port, { fetchImpl = fetch, timeoutMs = 12000 } = {}) {
+/** 向自有域名发号机申请或续用一条专属 Named Tunnel 租约。 */
+export async function requestBrokerLease(brokerUrl, port, { savedLease = null, fetchImpl = fetch, timeoutMs = 12000 } = {}) {
   const base = String(brokerUrl || "").trim().replace(/\/+$/, "");
   if (!base || !/^https?:\/\//i.test(base)) return { ok: false, err: "发号机地址无效" };
+  const payload = { port: Number(port) || 8787 };
+  if (
+    savedLease &&
+    savedLease.brokerUrl === base &&
+    savedLease.tunnelId &&
+    savedLease.hostname &&
+    savedLease.releaseKey
+  ) {
+    payload.tunnelId = String(savedLease.tunnelId);
+    payload.hostname = String(savedLease.hostname);
+    payload.releaseKey = String(savedLease.releaseKey);
+  }
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -483,7 +495,7 @@ export async function requestBrokerLease(brokerUrl, port, { fetchImpl = fetch, t
       method: "POST",
       signal: ctl.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ port: Number(port) || 8787 }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok || !data.url || !data.token) {
@@ -491,6 +503,7 @@ export async function requestBrokerLease(brokerUrl, port, { fetchImpl = fetch, t
     }
     return {
       ok: true,
+      reused: Boolean(data.reused),
       url: String(data.url).replace(/\/+$/, ""),
       hostname: String(data.hostname || ""),
       tunnelId: String(data.tunnelId || ""),
@@ -514,6 +527,7 @@ export async function establishTunnel({
   publicUrl = "",
   tunnelToken = "",
   brokerUrl = DEFAULT_BROKER_URL,
+  savedLease = null,
   timeoutMs = 35000,
   probeTimeoutMs = 35000,
   env = process.env,
@@ -771,8 +785,8 @@ export async function establishTunnel({
         attempts.push({ provider: "broker", mode: "lease", ok: false, err: "cloudflared 缺失", kind: "missing" });
         continue;
       }
-      onStatus("正在申请专属公网通道（免 429）…");
-      const lease = await requestBrokerLease(cleanBroker, port, { fetchImpl, timeoutMs: 12000 });
+      onStatus(savedLease?.tunnelId ? "正在恢复你的专属固定公网地址…" : "正在申请专属固定公网地址（免 429）…");
+      const lease = await requestBrokerLease(cleanBroker, port, { savedLease, fetchImpl, timeoutMs: 12000 });
       if (!lease.ok) {
         const errKind = classifyTunnelError(lease.err);
         attempts.push({ provider: "broker", mode: "lease", ok: false, err: lease.err, kind: errKind });
@@ -795,7 +809,7 @@ export async function establishTunnel({
           }
         );
       } catch (err) {
-        await releaseBrokerLease(lease, { fetchImpl });
+        if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
         attempts.push({ provider: "broker", mode: "spawn", ok: false, err: stripAnsiLine(err?.message || err), kind: "unknown" });
         continue;
       }
@@ -803,7 +817,7 @@ export async function establishTunnel({
       await sleep(1200);
       if (child && child.exitCode !== null && child.exitCode !== undefined) {
         killChildSafe(child);
-        await releaseBrokerLease(lease, { fetchImpl });
+        if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
         attempts.push({ provider: "broker", mode: "run", ok: false, err: `cloudflared 提前退出（退出码 ${child.exitCode}）`, kind: "network" });
         continue;
       }
@@ -812,15 +826,16 @@ export async function establishTunnel({
       const ready = await probe(lease.url, { timeoutMs: Math.min(probeTimeoutMs, 25000) });
       if (!ready) {
         killChildSafe(child);
-        await releaseBrokerLease(lease, { fetchImpl });
+        if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
         attempts.push({ provider: "broker", mode: "probe", ok: false, url: lease.url, err: "专属通道公网探活未通过", kind: "network" });
         continue;
       }
 
-      attempts.push({ provider: "broker", mode: "lease", ok: true, url: lease.url });
+      attempts.push({ provider: "broker", mode: lease.reused ? "renew" : "lease", ok: true, url: lease.url });
       return {
         url: lease.url,
         provider: "broker",
+        reused: Boolean(lease.reused),
         fallbackUsed: false,
         notReady: false,
         interstitial: false,

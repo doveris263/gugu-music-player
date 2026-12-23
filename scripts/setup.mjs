@@ -36,9 +36,9 @@ const WANT_TUNNEL = !argv.includes("--no-tunnel") && TUNNEL_PROVIDER !== "none";
 const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.5";
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.6";
   } catch {
-    return "1.2.5";
+    return "1.2.6";
   }
 })();
 initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });
@@ -145,19 +145,32 @@ function killAllChildren() {
   }
   children.clear();
 }
+const BROKER_LEASE_FILE = path.join(BIN_DIR, "broker-lease.json");
+function loadSavedBrokerLease() {
+  try {
+    const data = JSON.parse(fs.readFileSync(BROKER_LEASE_FILE, "utf8"));
+    if (data && data.brokerUrl && data.tunnelId && data.hostname && data.releaseKey) return data;
+  } catch {}
+  return null;
+}
+function saveBrokerLease(lease, url) {
+  try {
+    fs.mkdirSync(BIN_DIR, { recursive: true });
+    fs.writeFileSync(
+      BROKER_LEASE_FILE,
+      JSON.stringify({ ...lease, url, updatedAt: Date.now() }, null, 2) + "\n",
+      "utf8"
+    );
+  } catch {}
+}
+
 function shutdown(code = 0) {
   if (closing) return;
   closing = true;
   killAllChildren();
-  const leaseToFree = activeLease;
+  // 专属固定地址租约保留在账号中以便下次启动复用（由服务端 30 天超期与 LRU 策略管理），
+  // 仅停止本机子进程，不再在正常关窗时删除隧道。
   activeLease = null;
-  if (leaseToFree) {
-    Promise.race([
-      releaseBrokerLease(leaseToFree),
-      new Promise((r) => setTimeout(r, 2500)),
-    ]).finally(() => process.exit(code));
-    return;
-  }
   setTimeout(() => process.exit(code), 300).unref?.();
 }
 process.on("SIGINT", () => shutdown(0));
@@ -380,6 +393,7 @@ if (WANT_TUNNEL) {
   const needCf = !PUBLIC_URL_OVERRIDE && (TUNNEL_TOKEN || TUNNEL_PROVIDER === "auto" || TUNNEL_PROVIDER === "broker" || TUNNEL_PROVIDER === "cloudflare" || TUNNEL_PROVIDER === "cf");
   const cfAvailable = needCf ? await ensureCloudflared() : fs.existsSync(cfPath);
   const perTry = Number(process.env.GUGU_TUNNEL_TIMEOUT || 35000);
+  const savedLease = loadSavedBrokerLease();
   tunnelResult = await establishTunnel({
     port: PORT,
     rootDir: ROOT,
@@ -389,11 +403,15 @@ if (WANT_TUNNEL) {
     publicUrl: PUBLIC_URL_OVERRIDE,
     tunnelToken: TUNNEL_TOKEN,
     brokerUrl: BROKER_URL,
+    savedLease,
     timeoutMs: perTry,
     onStatus: (msg) => say(c.dim + `  ${msg}` + c.reset),
   });
   if (tunnelResult.child) trackChild(tunnelResult.child);
-  if (tunnelResult.lease) activeLease = tunnelResult.lease;
+  if (tunnelResult.lease) {
+    activeLease = tunnelResult.lease;
+    saveBrokerLease(tunnelResult.lease, tunnelResult.url);
+  }
   publicUrl = tunnelResult.url;
   tunnelErr = tunnelResult.err;
   tunnelReady = Boolean(tunnelResult.url) && !tunnelResult.notReady;
@@ -417,7 +435,13 @@ if (hasPublic) {
   const copied = copyToClipboard(installUrl);
   say("");
   if (tunnelResult?.provider === "broker") {
-    say(`  ${c.green}${c.bold}已建立专属公网通道（免 429，无拦截页）${c.reset}`);
+    say(
+      `  ${c.green}${c.bold}` +
+        (tunnelResult.reused
+          ? "已恢复你的专属固定地址（装一次永久有效，不用再重粘）"
+          : "已建立你的专属固定地址（已保存本机，下次重启地址不变）") +
+        c.reset
+    );
     say("");
   } else if (tunnelResult?.fallbackUsed) {
     say(`  ${c.yellow}${c.bold}已自动切换到备用公网通道（${tunnelResult.provider}）${c.reset}`);
@@ -490,7 +514,13 @@ if (hasPublic) {
   say(`${c.cyan}${c.bold}${localUrl}${c.reset}`);
   say("");
 }
-say(`  ${c.dim}提示：这个窗口要一直开着；关掉或重启后地址会变，需要重新安装一次。${c.reset}`);
+say(
+  `  ${c.dim}` +
+    (tunnelResult?.provider === "broker"
+      ? "提示：这个窗口要一直开着；关掉后下次重启仍会沿用同一个地址（无需重新安装）。"
+      : "提示：这个窗口要一直开着；关掉或重启后地址会变，需要重新安装一次。") +
+    c.reset
+);
 say("");
 
 // ---------- 5. 后台检查更新（不阻塞启动） ----------

@@ -11,8 +11,10 @@
 //   2. Ingress 强制写死 http://127.0.0.1:<port>（端口限制 1024..65535），杜绝开放代理滥用。
 //   3. 单级子域名（gugu-xxxxxxxx.<BASE_DOMAIN>），确保 Cloudflare 免费通用 SSL 证书自动覆盖。
 //   4. 释放接口采用无状态 HMAC-SHA256 releaseKey 校验（常量时间比对），无需 KV/数据库。
-//   5. Cron 定时任务每小时自动回收离线超过 2 小时的 gugu-* 隧道及孤儿 DNS 记录，
-//      并设置 850 条软上限（低于免费账号 1000 条限额），留出 150 条安全余量。
+//   5. 默认保留用户专属隧道 30 天（装一次后重启仍沿用同一地址，不用重新粘贴）；
+//      Cron 定时任务每小时自动回收超期离线隧道与孤儿 DNS 记录，并在逼近 850 条软上限时
+//      按「最久未使用（LRU）」自动淘汰旧的离线 gugu-* 隧道，留出 150 条安全余量。
+//   6. 不下发 CORS * 头（客户端为 Node.js 桌面端），防止跨站网页脚本滥用发号接口。
 //
 // 必须配置的 Cloudflare Secrets（严禁写入源码或仓库）：
 //   - CF_ACCOUNT_ID    Cloudflare 账户 ID
@@ -27,7 +29,7 @@ function getConfig(env = {}) {
   const prefix = String(env.TUNNEL_PREFIX || "gugu-").trim().toLowerCase();
   const maxTunnels = Math.max(10, Math.min(950, Number(env.MAX_TUNNELS || 850)));
   const maxPerIpPerHour = Math.max(1, Math.min(60, Number(env.MAX_PER_IP_PER_HOUR || 6)));
-  const cleanupMaxAgeHours = Math.max(1, Math.min(72, Number(env.CLEANUP_MAX_AGE_HOURS || 2)));
+  const cleanupMaxAgeHours = Math.max(1, Math.min(2160, Number(env.CLEANUP_MAX_AGE_HOURS || 720)));
   return { baseDomain, prefix, maxTunnels, maxPerIpPerHour, cleanupMaxAgeHours };
 }
 
@@ -98,9 +100,7 @@ function jsonResp(body, status = 200) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Release-Key",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
@@ -169,19 +169,22 @@ async function deleteTunnelSafe(env, cfg, tunnelId, tunnelName) {
   return true;
 }
 
-export async function cleanupStaleTunnels(env) {
+export async function cleanupStaleTunnels(env, { targetMax = 0 } = {}) {
   const cfg = getConfig(env);
   const cutoffMs = Date.now() - cfg.cleanupMaxAgeHours * 60 * 60 * 1000;
   const tunnels = await listAllTunnels(env);
   const managed = tunnels.filter((t) => isManagedTunnelName(t.name, cfg.prefix));
   const liveIds = new Set();
+  const offlineCandidates = [];
   let deletedTunnels = 0;
   let deletedDns = 0;
 
   for (const t of managed) {
     const createdAt = Date.parse(t.created_at || "") || 0;
+    const inactiveAt = Date.parse(t.conns_inactive_at || t.connections_inactive_at || "") || createdAt;
     const activeConns = Array.isArray(t.connections) ? t.connections.length : 0;
-    const isStale = t.status !== "healthy" && activeConns === 0 && createdAt > 0 && createdAt < cutoffMs;
+    const isOffline = t.status !== "healthy" && activeConns === 0;
+    const isStale = isOffline && createdAt > 0 && inactiveAt < cutoffMs;
     if (isStale) {
       const hostname = `${t.name}.${cfg.baseDomain}`;
       try {
@@ -192,6 +195,27 @@ export async function cleanupStaleTunnels(env) {
       } catch {}
     } else {
       liveIds.add(t.id);
+      if (isOffline) offlineCandidates.push({ t, lastActive: inactiveAt });
+    }
+  }
+
+  // 若逼近上限（如 850 条），按 LRU（最久未在线）淘汰离线隧道，留出缓冲余量
+  let remaining = managed.length - deletedTunnels;
+  if (targetMax > 0 && remaining > targetMax && offlineCandidates.length > 0) {
+    offlineCandidates.sort((a, b) => a.lastActive - b.lastActive);
+    for (const { t } of offlineCandidates) {
+      if (remaining <= targetMax) break;
+      const hostname = `${t.name}.${cfg.baseDomain}`;
+      try {
+        deletedDns += await deleteDnsByHostname(env, cfg, hostname);
+      } catch {}
+      try {
+        if (await deleteTunnelSafe(env, cfg, t.id, t.name)) {
+          deletedTunnels++;
+          remaining--;
+          liveIds.delete(t.id);
+        }
+      } catch {}
     }
   }
 
@@ -207,7 +231,7 @@ export async function cleanupStaleTunnels(env) {
     }
   }
 
-  return { checked: managed.length, deletedTunnels, deletedDns, remaining: managed.length - deletedTunnels };
+  return { checked: managed.length, deletedTunnels, deletedDns, remaining };
 }
 
 // 轻量按 IP 限流（基于 Cloudflare Cache API，无需绑定 KV；同一边缘节点生效）
@@ -230,15 +254,62 @@ async function checkRateLimit(request, maxPerHour) {
   return true;
 }
 
+async function tryReuseLease(env, cfg, body, port) {
+  const tunnelId = String(body.tunnelId || "").trim();
+  const hostname = String(body.hostname || "").trim().toLowerCase();
+  const releaseKey = String(body.releaseKey || "").trim();
+  if (!tunnelId || !hostname || !releaseKey) return null;
+  if (!/^[a-f0-9-]{36}$/i.test(tunnelId)) return null;
+  if (!isManagedDnsName(hostname, cfg.baseDomain, cfg.prefix)) return null;
+
+  const secret = env.RELEASE_SECRET || env.CF_API_TOKEN;
+  const ok = await verifyReleaseKey(secret, tunnelId, hostname, releaseKey);
+  if (!ok) return null;
+
+  try {
+    const info = await cfFetch(env, `/accounts/${env.CF_ACCOUNT_ID}/cfd_tunnel/${tunnelId}`);
+    const remote = info.result;
+    if (!remote || remote.deleted_at) return null;
+    const remoteName = String(remote.name || "");
+    if (!isManagedTunnelName(remoteName, cfg.prefix)) return null;
+    if (`${remoteName}.${cfg.baseDomain}`.toLowerCase() !== hostname) return null;
+
+    // 同步更新本地端口（防止用户换了端口后旧地址失效）
+    await cfFetch(env, `/accounts/${env.CF_ACCOUNT_ID}/cfd_tunnel/${tunnelId}/configurations`, {
+      method: "PUT",
+      body: JSON.stringify({
+        config: {
+          ingress: [
+            { hostname, service: `http://127.0.0.1:${port}` },
+            { service: "http_status:404" },
+          ],
+        },
+      }),
+    });
+
+    const tokenRes = await cfFetch(env, `/accounts/${env.CF_ACCOUNT_ID}/cfd_tunnel/${tunnelId}/token`);
+    const token = tokenRes.result || "";
+    if (!token) return null;
+
+    return {
+      ok: true,
+      reused: true,
+      url: `https://${hostname}`,
+      hostname,
+      tunnelId,
+      token,
+      releaseKey,
+      expiresHint: `长期保留（离线超过 ${Math.round(cfg.cleanupMaxAgeHours / 24)} 天或名额将满时自动淘汰）`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function handleLease(request, env) {
   const cfg = getConfig(env);
   if (!env.CF_ACCOUNT_ID || !env.CF_ZONE_ID || !env.CF_API_TOKEN) {
     return jsonResp({ ok: false, error: "发号机尚未完成密钥配置" }, 503);
-  }
-
-  const allowed = await checkRateLimit(request, cfg.maxPerIpPerHour);
-  if (!allowed) {
-    return jsonResp({ ok: false, error: "请求过于频繁，请稍后再试（每小时最多申请有限条通道）" }, 429);
   }
 
   let body = {};
@@ -250,11 +321,22 @@ async function handleLease(request, env) {
     return jsonResp({ ok: false, error: "无效端口（需为 1024-65535 的整数）" }, 400);
   }
 
-  // 检查容量上限，如逼近上限先自动回收一次离线隧道
+  // 优先复用用户上次保存的专属地址（HMAC 校验通过且远端隧道仍在，免新占名额）
+  const reused = await tryReuseLease(env, cfg, body, port);
+  if (reused) {
+    return jsonResp(reused, 200);
+  }
+
+  const allowed = await checkRateLimit(request, cfg.maxPerIpPerHour);
+  if (!allowed) {
+    return jsonResp({ ok: false, error: "请求过于频繁，请稍后再试（每小时最多申请有限条通道）" }, 429);
+  }
+
+  // 检查容量上限，如逼近上限先按 LRU 自动回收最久未在线的离线隧道
   let all = await listAllTunnels(env);
   let managedCount = all.filter((t) => isManagedTunnelName(t.name, cfg.prefix)).length;
   if (managedCount >= cfg.maxTunnels) {
-    const cleaned = await cleanupStaleTunnels(env);
+    const cleaned = await cleanupStaleTunnels(env, { targetMax: Math.max(10, cfg.maxTunnels - 20) });
     managedCount = cleaned.remaining;
     if (managedCount >= cfg.maxTunnels) {
       return jsonResp({ ok: false, error: "专属隧道名额暂满，请稍后再试" }, 503);
@@ -309,12 +391,13 @@ async function handleLease(request, env) {
     return jsonResp(
       {
         ok: true,
+        reused: false,
         url: `https://${hostname}`,
         hostname,
         tunnelId,
         token,
         releaseKey,
-        expiresHint: `离线超过 ${cfg.cleanupMaxAgeHours} 小时后自动回收`,
+        expiresHint: `长期保留（离线超过 ${Math.round(cfg.cleanupMaxAgeHours / 24)} 天或名额将满时自动淘汰）`,
       },
       201
     );
@@ -372,7 +455,7 @@ async function handleRelease(request, env, tunnelId) {
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
-      return jsonResp({ ok: true }, 204);
+      return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
     }
     const url = new URL(request.url);
     const cfg = getConfig(env);

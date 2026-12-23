@@ -539,6 +539,7 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
   const res1 = await establishTunnel({
     port: PORT,
     provider: "auto",
+    brokerUrl: "none",
     cfPath: "cloudflared",
     env: { HTTPS_PROXY: "http://127.0.0.1:7890" },
     platform: "linux",
@@ -571,6 +572,7 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
   const res2 = await establishTunnel({
     port: PORT,
     provider: "auto",
+    brokerUrl: "none",
     cfPath: "cloudflared",
     env: {},
     platform: "linux",
@@ -702,6 +704,7 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
   const res3 = await establishTunnel({
     port: PORT,
     provider: "auto",
+    brokerUrl: "none",
     cfPath: "cloudflared",
     env: {},
     platform: "linux",
@@ -758,6 +761,7 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
   const res4 = await establishTunnel({
     port: PORT,
     provider: "auto",
+    brokerUrl: "none",
     cfPath: "cloudflared",
     env: {},
     platform: "linux",
@@ -880,6 +884,60 @@ console.log("\n[10] 隧道 429 自动降级、脱敏与边界修复");
     assert.equal(brokerFailFallback.provider, "cloudflare");
     assert.equal(brokerFailFallback.url, "https://fallback-ok." + "trycloudflare.com");
     assert.deepEqual(brokerCalls, ["cloudflare"]);
+  });
+
+  // v1.2.6：复用固定地址租约 + Worker 移除 CORS *
+  const saved = {
+    brokerUrl: "https://tunnel-api.253668345.xyz",
+    tunnelId: "11111111-2222-3333-4444-555555555555",
+    hostname: "gugu-deadbeef.253668345.xyz",
+    releaseKey: "fake-release-456",
+  };
+  let sentBody = null;
+  const reusedRes = await establishTunnel({
+    port: PORT,
+    provider: "auto",
+    brokerUrl: saved.brokerUrl,
+    savedLease: saved,
+    cfPath: "cloudflared",
+    env: {},
+    platform: "linux",
+    onStatus: () => {},
+    sleep: async () => {},
+    fetchImpl: async (_url, init) => {
+      sentBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          reused: true,
+          url: `https://${saved.hostname}`,
+          hostname: saved.hostname,
+          tunnelId: saved.tunnelId,
+          token: "reused-token",
+          releaseKey: saved.releaseKey,
+        }),
+      };
+    },
+    spawnImpl: () => ({ exitCode: null, kill() {} }),
+    probe: async () => true,
+  });
+  check("客户端携带 savedLease 可复用同一固定地址（reused: true）", () => {
+    assert.equal(sentBody?.tunnelId, saved.tunnelId);
+    assert.equal(sentBody?.releaseKey, saved.releaseKey);
+    assert.equal(reusedRes.provider, "broker");
+    assert.equal(reusedRes.reused, true);
+    assert.equal(reusedRes.url, `https://${saved.hostname}`);
+  });
+
+  const workerMod = await import("../worker/tunnel-broker.js");
+  const optRes = await workerMod.default.fetch(new Request("https://tunnel-api.253668345.xyz/v1/lease", { method: "OPTIONS" }), {});
+  const healthRes = await workerMod.default.fetch(new Request("https://tunnel-api.253668345.xyz/health", { method: "GET" }), {});
+  check("Worker 已移除 CORS * 并拒绝跨站 OPTIONS 预检", () => {
+    assert.equal(optRes.status, 405);
+    assert.equal(healthRes.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(healthRes.headers.get("X-Content-Type-Options"), "nosniff");
   });
 }
 
