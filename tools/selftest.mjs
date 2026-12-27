@@ -67,12 +67,12 @@ check("health 正常且带服务器时间", () => {
 const manifest = await json(await fetch(`${BASE}/manifest.json`));
 check("manifest 可被 OBR 读取", () => {
   assert.equal(manifest.body.manifest_version, 1);
-  // 用相对路径：根路径托管（本机）和 GitHub Pages 子路径托管都能用
-  assert.equal(manifest.body.action.popover, "./");
-  assert.equal(manifest.body.background_url, "./background.html");
-  assert.equal(manifest.body.icon, "./icon.png");
+  // 用 OBR 规范的根相对路径（以 / 开头），避免 OBR 直接拼接 origin + path 产生带尾点的 https://域名./... 畸形 URL
+  assert.equal(manifest.body.action.popover, "/");
+  assert.equal(manifest.body.background_url, "/background.html");
+  assert.equal(manifest.body.icon, "/icon.png");
   // 边栏按钮用单色简化版（OBR 会对它做单色遮罩）
-  assert.equal(manifest.body.action.icon, "./icon-action.svg");
+  assert.equal(manifest.body.action.icon, "/icon-action.svg");
   assert.ok(fs.existsSync(path.join(ROOT, "public/icon.png")));
   assert.ok(manifest.body.name.length <= 45);
   assert.equal(manifest.body.author, "鸽翅");
