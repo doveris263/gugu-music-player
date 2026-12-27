@@ -281,7 +281,7 @@ async function tryReuseLease(env, cfg, body, port) {
         config: {
           ingress: [
             { hostname, service: `http://127.0.0.1:${port}` },
-            { service: "http_status:404" },
+            { service: `http://127.0.0.1:${port}` },
           ],
         },
       }),
@@ -363,7 +363,7 @@ async function handleLease(request, env) {
         config: {
           ingress: [
             { hostname, service: `http://127.0.0.1:${port}` },
-            { service: "http_status:404" },
+            { service: `http://127.0.0.1:${port}` },
           ],
         },
       }),
