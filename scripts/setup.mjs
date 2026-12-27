@@ -36,9 +36,9 @@ const WANT_TUNNEL = !argv.includes("--no-tunnel") && TUNNEL_PROVIDER !== "none";
 const DATA_DIR = path.resolve(arg("data", process.env.DATA_DIR || path.join(ROOT, "data")));
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.6";
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "1.2.7";
   } catch {
-    return "1.2.6";
+    return "1.2.7";
   }
 })();
 initLog(DATA_DIR, { rootDir: ROOT, version: APP_VERSION, meta: { port: PREFERRED_PORT, host: "0.0.0.0", argv } });

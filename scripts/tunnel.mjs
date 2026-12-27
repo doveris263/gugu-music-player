@@ -10,6 +10,7 @@
 //      备用通道支持 443 端口（serveo -p 443 / pinggy -p 443），可穿破封锁出站 SSH 22 端口的校园网/企业网。
 //   4. probePublic() 必须校验 /api/health 返回合法 JSON 且 ok === true，避免把拦截页/错误页当成可用地址。
 import { spawn, spawnSync } from "node:child_process";
+import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
@@ -142,25 +143,132 @@ export function hasSshClient(platform = os.platform()) {
   }
 }
 
+/** 向指定 Cloudflare 边缘 IP 发送带 SNI + Host 头的 HTTPS /api/health 探活（避免提前查新子域名触发本机 DNS 负缓存）。 */
+function probeHttpsAtIp(ip, parsed, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const req = https.request(
+      {
+        host: ip,
+        port: parsed.port ? Number(parsed.port) : 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "GET",
+        servername: parsed.hostname,
+        headers: {
+          Host: parsed.host,
+          Accept: "application/json",
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on("data", (c) => {
+          if (total < 8192) {
+            chunks.push(c);
+            total += c.length;
+          }
+        });
+        res.on("end", () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+              if (data && data.ok === true) return done(true);
+            } catch {}
+          }
+          done(false);
+        });
+        res.on("error", () => done(false));
+      }
+    );
+    const timer = setTimeout(() => {
+      req.destroy();
+      done(false);
+    }, timeoutMs);
+    req.on("error", () => done(false));
+    req.end();
+  });
+}
+
+/** 绕过本机系统/代理 DNS 负缓存：优先用同源边缘域名（如发号机域名）或公共 DNS（1.1.1.1 / 8.8.8.8）直连 SNI 探活 /api/health。 */
+async function probePublicDirectDns(cleanBase, timeoutMs = 5000, edgeHost = "") {
+  let parsed;
+  try {
+    parsed = new URL(`${cleanBase}/api/health`);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname;
+  if (!hostname || hostname === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false;
+
+  // 1. 若提供了同源边缘域名（例如 tunnel-api.253668345.xyz 与 gugu-xxxx.253668345.xyz 共享同一 Cloudflare 边缘 IP），
+  //    直接查边缘域名的 IP 并以目标 hostname 作为 SNI/Host 探活，完全不触发新子域名的本机 NXDOMAIN 负缓存。
+  if (edgeHost) {
+    try {
+      const r = await dns.lookup(edgeHost);
+      if (r?.address && (await probeHttpsAtIp(r.address, parsed, timeoutMs))) {
+        return true;
+      }
+    } catch {}
+  }
+
+  // 2. 回退到公共 DNS（1.1.1.1 / 8.8.8.8）解析目标域名
+  let ips = [];
+  try {
+    const resolver = new dns.Resolver();
+    resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+    ips = await Promise.race([
+      resolver.resolve4(hostname),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("dns timeout")), Math.min(timeoutMs, 3000))),
+    ]);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(ips) || !ips.length) return false;
+  return probeHttpsAtIp(ips[0], parsed, timeoutMs);
+}
+
 /** 校验公网地址是否真正穿透到了本机服务端（必须返回 JSON 且 ok === true，拒绝 200 拦截页）。 */
-export async function probePublic(base, { timeoutMs = 35000, intervalMs = 1500, fetchImpl = fetch } = {}) {
+export async function probePublic(base, { timeoutMs = 35000, intervalMs = 1500, fetchImpl = fetch, edgeHost = "" } = {}) {
   const cleanBase = String(base || "").replace(/\/+$/, "");
   if (!cleanBase) return false;
   const deadline = Date.now() + timeoutMs;
+  const allowDirectDnsFallback = fetchImpl === fetch;
   while (Date.now() < deadline) {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 5000);
-    try {
-      const res = await fetchImpl(`${cleanBase}/api/health`, {
-        signal: ctl.signal,
-        headers: { Accept: "application/json" },
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data && data.ok === true) return true;
+    // 若指定了同源 Cloudflare 边缘域名（如新创建的专属固定子域名），优先走边缘 IP + SNI 探活，
+    // 避免在刚建 DNS 的前几秒查询系统 DNS 而触发 Windows/Clash 的 NXDOMAIN 负缓存。
+    if (allowDirectDnsFallback && edgeHost) {
+      const okEdge = await probePublicDirectDns(cleanBase, Math.min(5000, Math.max(1500, deadline - Date.now())), edgeHost);
+      if (okEdge) return true;
+    } else {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 5000);
+      let hitDnsMiss = false;
+      try {
+        const res = await fetchImpl(`${cleanBase}/api/health`, {
+          signal: ctl.signal,
+          headers: { Accept: "application/json" },
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.ok === true) return true;
+        }
+      } catch (err) {
+        const code = err?.cause?.code || err?.code || "";
+        if (code === "ENOTFOUND" || code === "EAI_AGAIN") hitDnsMiss = true;
+      } finally {
+        clearTimeout(t);
       }
-    } catch {} finally {
-      clearTimeout(t);
+      if (allowDirectDnsFallback && hitDnsMiss) {
+        const okDirect = await probePublicDirectDns(cleanBase, Math.min(5000, Math.max(1500, deadline - Date.now())));
+        if (okDirect) return true;
+      }
     }
     if (Date.now() + intervalMs >= deadline) break;
     await new Promise((r) => setTimeout(r, intervalMs));
@@ -814,17 +922,54 @@ export async function establishTunnel({
         continue;
       }
 
-      await sleep(1200);
-      if (child && child.exitCode !== null && child.exitCode !== undefined) {
-        killChildSafe(child);
-        if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
-        attempts.push({ provider: "broker", mode: "run", ok: false, err: `cloudflared 提前退出（退出码 ${child.exitCode}）`, kind: "network" });
-        continue;
+      // 先等待 cloudflared 完成至少 1 条边缘注册，避免在 DNS 刚创建的第 1 秒触发系统 DNS 负缓存（NXDOMAIN）
+      let cfRegistered = false;
+      if (child && typeof child.stderr?.on === "function") {
+        const waitRes = await new Promise((resolve) => {
+          let settled = false;
+          const done = (v) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(v);
+          };
+          const onChunk = (chunk) => {
+            const text = chunk.toString();
+            if (/Registered tunnel connection/i.test(text)) done({ connected: true });
+          };
+          child.stdout?.on("data", onChunk);
+          child.stderr?.on("data", onChunk);
+          child.on?.("exit", (code) => done({ exited: true, code }));
+          const timer = setTimeout(() => done({ connected: false }), 12000);
+        });
+        if (waitRes.exited) {
+          killChildSafe(child);
+          if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
+          attempts.push({ provider: "broker", mode: "run", ok: false, err: `cloudflared 提前退出（退出码 ${waitRes.code}）`, kind: "network" });
+          continue;
+        }
+        cfRegistered = Boolean(waitRes.connected);
+        if (cfRegistered && !lease.reused) {
+          // 首次新建的子域名多留 1.5s 给权威 DNS 同步，减少本机系统 DNS 命中 NXDOMAIN 负缓存的概率
+          await sleep(1500);
+        }
+      } else {
+        await sleep(1200);
+        if (child && child.exitCode !== null && child.exitCode !== undefined) {
+          killChildSafe(child);
+          if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
+          attempts.push({ provider: "broker", mode: "run", ok: false, err: `cloudflared 提前退出（退出码 ${child.exitCode}）`, kind: "network" });
+          continue;
+        }
       }
 
       onStatus(`正在确认专属公网地址可用：${lease.url} …`);
-      const ready = await probe(lease.url, { timeoutMs: Math.min(probeTimeoutMs, 25000) });
-      if (!ready) {
+      let brokerEdgeHost = "";
+      try {
+        brokerEdgeHost = new URL(cleanBroker).hostname;
+      } catch {}
+      const ready = await probe(lease.url, { timeoutMs: Math.min(probeTimeoutMs, 25000), edgeHost: brokerEdgeHost });
+      if (!ready && !cfRegistered) {
         killChildSafe(child);
         if (!lease.reused) await releaseBrokerLease(lease, { fetchImpl });
         attempts.push({ provider: "broker", mode: "probe", ok: false, url: lease.url, err: "专属通道公网探活未通过", kind: "network" });
@@ -837,7 +982,7 @@ export async function establishTunnel({
         provider: "broker",
         reused: Boolean(lease.reused),
         fallbackUsed: false,
-        notReady: false,
+        notReady: !ready,
         interstitial: false,
         slowKbps: 0,
         err: "",

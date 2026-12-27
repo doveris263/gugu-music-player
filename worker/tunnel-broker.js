@@ -28,7 +28,7 @@ function getConfig(env = {}) {
   const baseDomain = String(env.BASE_DOMAIN || "253668345.xyz").trim().toLowerCase();
   const prefix = String(env.TUNNEL_PREFIX || "gugu-").trim().toLowerCase();
   const maxTunnels = Math.max(10, Math.min(950, Number(env.MAX_TUNNELS || 850)));
-  const maxPerIpPerHour = Math.max(1, Math.min(60, Number(env.MAX_PER_IP_PER_HOUR || 6)));
+  const maxPerIpPerHour = Math.max(1, Math.min(120, Number(env.MAX_PER_IP_PER_HOUR || 50)));
   const cleanupMaxAgeHours = Math.max(1, Math.min(2160, Number(env.CLEANUP_MAX_AGE_HOURS || 720)));
   return { baseDomain, prefix, maxTunnels, maxPerIpPerHour, cleanupMaxAgeHours };
 }
